@@ -25,4 +25,3 @@ if [ "$command_name" = "help" ]; then
 fi
 
 exec docker compose run --rm --no-deps runner "$@"
-

@@ -25,6 +25,8 @@ Codex 可以正常使用本地 shell 和文件编辑工具。对于每个测试�
 
 默认资源限制与已发布的基线环境一致：每个推理容器使用 20 个 CPU、60 GB 内存，最长运行 6 小时。你可以在 `.env` 中修改这些设置，也可以通过 `--cpus`、`--memory` 和 `--wall-time` 参数覆盖。每个并发 worker 都需要一份独立的资源配额。完整运行全部 200 个任务还需要大量磁盘空间，因此建议先从单个任务开始。
 
+官方评测容器默认使用 4 GB 的硬内存上限（RAM 与 swap 合计），避免错误实现或测试耗尽宿主机内存。可通过 `.env` 中的 `PB_EVAL_DOCKER_MEMORY` 修改默认值，或使用 `--eval-docker-memory 8g` 按次覆盖。该限制作用于每个评测容器；提高 `--eval-workers` 或 `--branch-workers` 会同时增加总资源占用。大型提交如果因内存不足评测失败，应在资源允许时提高该值后重新评测。
+
 ## 快速开始
 
 创建本地配置文件：
@@ -77,7 +79,11 @@ registry.example.com/programbench/sharkdp_1776_hyperfine.327d5f4:task_cleanroom_
   --instance sharkdp__hyperfine.327d5f4 \
   --run-name sol-hyperfine
 
-./pb eval sol-hyperfine
+./pb eval sol-hyperfine \
+  --eval-workers 1 \
+  --branch-workers 1 \
+  --eval-docker-cpus 1 \
+  --eval-docker-memory 4g
 ```
 
 已有提交会被自动跳过。传入 `--redo` 可以重新运行；旧的实例目录会被重命名保留，而不是直接删除。

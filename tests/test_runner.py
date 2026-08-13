@@ -173,11 +173,27 @@ def test_evaluate_run_uses_manifest_task_image_namespace(
     monkeypatch.setattr("pb_runner.runner.subprocess.run", fake_run)
 
     assert evaluate_run(
-        tmp_path, workers=1, branch_workers=1, docker_cpus=1
+        tmp_path,
+        workers=1,
+        branch_workers=1,
+        docker_cpus=1,
+        docker_memory="4g",
     ) == 0
     assert len(calls) == 2
     assert all(
         kwargs["env"]["PROGRAMBENCH_DOCKER_ORG"]
         == "registry.example.com/programbench"
+        for _, kwargs in calls
+    )
+    assert all(
+        kwargs["env"]["PROGRAMBENCH_DOCKER_EXECUTABLE"] == "pb-eval-docker"
+        for _, kwargs in calls
+    )
+    assert all(
+        kwargs["env"]["PB_EVAL_DOCKER_MEMORY"] == "4g"
+        for _, kwargs in calls
+    )
+    assert all(
+        kwargs["env"]["PB_EVAL_DOCKER_REAL_EXECUTABLE"] == "docker"
         for _, kwargs in calls
     )

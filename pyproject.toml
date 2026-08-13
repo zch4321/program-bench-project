@@ -25,6 +25,7 @@ test = [
 
 [project.scripts]
 pb-runner = "pb_runner.cli:main"
+pb-eval-docker = "pb_runner.eval_docker:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pb_runner"]
