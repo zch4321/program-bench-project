@@ -32,6 +32,13 @@ def _docker_memory_limit(value: str) -> str:
     return normalized
 
 
+def _env_enabled(name: str, default: bool = True) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _default_models_path(runtime: RuntimeConfig) -> Path:
     if configured := os.environ.get("PB_MODELS_CONFIG"):
         return Path(configured)
@@ -115,6 +122,12 @@ def _add_evaluation(
         type=_docker_memory_limit,
         default=os.environ.get("PB_EVAL_DOCKER_MEMORY", "4g"),
         help="Hard memory limit per evaluation container, including swap (default: 4g)",
+    )
+    parser.add_argument(
+        "--eval-live",
+        action=argparse.BooleanOptionalAction,
+        default=_env_enabled("PB_EVAL_LIVE"),
+        help="Stream evaluation stage, compile, and test output (default: enabled)",
     )
     parser.add_argument(
         "--force-eval",
@@ -312,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                 branch_workers=args.branch_workers,
                 docker_cpus=args.eval_docker_cpus,
                 docker_memory=args.eval_docker_memory,
+                live=args.eval_live,
                 force=args.force_eval,
             )
         if args.command == "run":
@@ -324,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
                 branch_workers=args.branch_workers,
                 docker_cpus=args.eval_docker_cpus,
                 docker_memory=args.eval_docker_memory,
+                live=args.eval_live,
                 force=args.force_eval,
             )
             return infer_returncode or eval_returncode

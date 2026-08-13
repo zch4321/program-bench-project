@@ -27,6 +27,10 @@ Codex 可以正常使用本地 shell 和文件编辑工具。对于每个测试�
 
 官方评测容器默认使用 4 GB 的硬内存上限（RAM 与 swap 合计），避免错误实现或测试耗尽宿主机内存。可通过 `.env` 中的 `PB_EVAL_DOCKER_MEMORY` 修改默认值，或使用 `--eval-docker-memory 8g` 按次覆盖。该限制作用于每个评测容器；提高 `--eval-workers` 或 `--branch-workers` 会同时增加总资源占用。大型提交如果因内存不足评测失败，应在资源允许时提高该值后重新评测。
 
+评测默认实时显示容器启动、编译、测试准备、pytest 和镜像快照阶段，并流式转发 `compile.sh` 与测试的标准输出和错误输出。ProgramBench 仍会保存原始输出到最终的 `.eval.json`。批量并行评测时如需避免日志交错，可传入 `--no-eval-live`，或在 `.env` 中设置 `PB_EVAL_LIVE=0`。
+
+评测默认向 ProgramBench 启用的 `pytest-rerunfailures` 追加 `--force-reruns=0`，因此失败或超时的测试只执行一次。这样可以避免重跑与 `pytest-timeout` 组合时第二次执行失去超时保护；整个测试分支的恢复重试逻辑不受影响。
+
 ## 快速开始
 
 创建本地配置文件：

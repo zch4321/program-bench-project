@@ -734,6 +734,7 @@ def evaluate_run(
     branch_workers: int,
     docker_cpus: int,
     docker_memory: str = "4g",
+    live: bool = True,
     force: bool = False,
 ) -> int:
     command = [
@@ -757,6 +758,7 @@ def evaluate_run(
         environment.setdefault("PB_EVAL_DOCKER_REAL_EXECUTABLE", "docker")
     environment["PROGRAMBENCH_DOCKER_EXECUTABLE"] = "pb-eval-docker"
     environment["PB_EVAL_DOCKER_MEMORY"] = docker_memory
+    environment["PB_EVAL_LIVE"] = "1" if live else "0"
     manifest_path = run_dir / "run.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())

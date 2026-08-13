@@ -197,3 +197,4 @@ def test_evaluate_run_uses_manifest_task_image_namespace(
         kwargs["env"]["PB_EVAL_DOCKER_REAL_EXECUTABLE"] == "docker"
         for _, kwargs in calls
     )
+    assert all(kwargs["env"]["PB_EVAL_LIVE"] == "1" for _, kwargs in calls)
