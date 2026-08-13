@@ -62,8 +62,10 @@ def _toml_literal(value: Any) -> str:
     raise TypeError(f"Unsupported TOML value: {type(value).__name__}")
 
 
-def instance_image(instance_id: str, tag: str) -> str:
-    return f"programbench/{instance_id.replace('__', '_1776_')}:{tag}"
+def instance_image(
+    instance_id: str, tag: str, image_org: str = "programbench"
+) -> str:
+    return f"{image_org.rstrip('/')}/{instance_id.replace('__', '_1776_')}:{tag}"
 
 
 def select_instances(
@@ -127,7 +129,9 @@ def _build_task_image(
     runtime: RuntimeConfig,
     instance_id: str,
 ) -> tuple[str, str]:
-    source_image = instance_image(instance_id, runtime.task_image_tag)
+    source_image = instance_image(
+        instance_id, runtime.task_image_tag, runtime.task_image_org
+    )
     docker.run(["pull", "--platform", "linux/amd64", source_image], timeout=1800)
     if not docker.image_exists(runtime.codex_asset_image):
         raise RuntimeError(
@@ -637,6 +641,10 @@ def _prepare_run_manifest(
                 existing_runtime.get("task_image_tag"),
                 runtime.task_image_tag,
             ),
+            "task image namespace": (
+                existing_runtime.get("task_image_org", "programbench"),
+                runtime.task_image_org,
+            ),
             "Codex asset image": (
                 existing_runtime.get("codex_asset_image"),
                 runtime.codex_asset_image,
@@ -729,7 +737,18 @@ def evaluate_run(
     ]
     if force:
         command.append("--force")
-    result = subprocess.run(command, check=False)
+    environment = os.environ.copy()
+    manifest_path = run_dir / "run.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        image_org = manifest.get("runtime", {}).get("task_image_org")
+        if image_org:
+            environment["PROGRAMBENCH_DOCKER_ORG"] = image_org
+    result = subprocess.run(command, check=False, env=environment)
     if result.returncode == 0:
-        subprocess.run(["programbench", "info", str(run_dir)], check=False)
+        subprocess.run(
+            ["programbench", "info", str(run_dir)],
+            check=False,
+            env=environment,
+        )
     return result.returncode

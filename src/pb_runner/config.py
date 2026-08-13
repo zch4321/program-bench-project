@@ -209,6 +209,7 @@ class RuntimeConfig:
     task_dockerfile: Path
     codex_asset_image: str
     proxy_image: str
+    task_image_org: str
     task_image_tag: str
     docker_cpus: float
     docker_memory: str
@@ -240,6 +241,12 @@ class RuntimeConfig:
             ),
             proxy_image=environment.get(
                 "PB_PROXY_IMAGE", "programbench-codex-proxy:local"
+            ),
+            task_image_org=(
+                environment.get("PROGRAMBENCH_DOCKER_ORG", "programbench")
+                .strip()
+                .rstrip("/")
+                or "programbench"
             ),
             task_image_tag=environment.get("PB_TASK_IMAGE_TAG", "task_cleanroom_v6"),
             docker_cpus=float(environment.get("PB_DOCKER_CPUS", "20")),

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pb_runner.config import ConfigError, ModelProfile, load_profile
+from pb_runner.config import ConfigError, ModelProfile, RuntimeConfig, load_profile
 
 
 def test_load_profile_expands_only_selected_profile_and_redacts_key(
@@ -104,3 +104,14 @@ def test_profile_metadata_redacts_secret_shaped_config_keys() -> None:
     assert profile.redacted()["codex_config"] == {
         "nested": {"authorization": "<redacted>", "safe": True}
     }
+
+
+def test_runtime_config_accepts_programbench_image_namespace(tmp_path: Path) -> None:
+    runtime = RuntimeConfig.from_env(
+        {
+            "PB_PROJECT_ROOT": str(tmp_path),
+            "PROGRAMBENCH_DOCKER_ORG": "registry.example.com/programbench/",
+        }
+    )
+
+    assert runtime.task_image_org == "registry.example.com/programbench"

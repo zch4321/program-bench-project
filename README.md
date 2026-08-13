@@ -53,6 +53,22 @@ cp configs/models.example.yaml configs/models.yaml
 
 运行结果会保存在宿主机的 `runs/sol-hyperfine/` 目录中。
 
+### 自定义任务镜像仓库
+
+如果 Docker Hub 连接不稳定，可以先在云厂商容器镜像服务中创建远程代理仓库，或把任务镜像同步到自己的仓库，然后在 `.env` 中指定相应命名空间：
+
+```dotenv
+PROGRAMBENCH_DOCKER_ORG=registry.example.com/programbench
+```
+
+该配置会同时作用于推理准备和官方评测，生成的镜像地址类似：
+
+```text
+registry.example.com/programbench/sharkdp_1776_hyperfine.327d5f4:task_cleanroom_v6
+```
+
+默认值仍为 Docker Hub 上的官方命名空间 `programbench`。公共镜像站可能只允许白名单中的仓库；配置前请先用完整地址执行一次 `docker pull`，确认目标 ProgramBench 镜像确实可以下载。
+
 如需把耗时较长的推理和评测拆开执行：
 
 ```bash
