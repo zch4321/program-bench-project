@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "programbench-codex-runner"
+version = "0.1.0"
+description = "Run Codex CLI as a reproducible ProgramBench inference harness"
+requires-python = ">=3.11"
+dependencies = [
+  "programbench==1.2.4",
+  "python-dotenv>=1.1,<2",
+  "PyYAML>=6.0.2,<7",
+]
+
+[project.optional-dependencies]
+proxy = [
+  "fastapi>=0.116,<1",
+  "httpx>=0.28,<1",
+  "uvicorn>=0.35,<1",
+]
+test = [
+  "pytest>=8.4,<9",
+]
+
+[project.scripts]
+pb-runner = "pb_runner.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pb_runner"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

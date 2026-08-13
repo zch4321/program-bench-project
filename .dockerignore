@@ -1,0 +1,11 @@
+.git
+.env
+.venv
+__pycache__
+.pytest_cache
+.ruff_cache
+runs
+configs/models.yaml
+dist
+build
+*.egg-info

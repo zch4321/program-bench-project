@@ -1,0 +1,49 @@
+name: programbench-codex
+
+services:
+  runner:
+    image: ${PB_RUNNER_IMAGE:-programbench-codex-runner:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PROGRAMBENCH_VERSION: ${PROGRAMBENCH_VERSION:-1.2.4}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CODEX_VERSION: ${CODEX_VERSION:-0.147.0}
+      PROGRAMBENCH_VERSION: ${PROGRAMBENCH_VERSION:-1.2.4}
+      PB_CODEX_ASSET_IMAGE: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
+      PB_PROXY_IMAGE: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
+      PB_TASK_IMAGE_TAG: ${PB_TASK_IMAGE_TAG:-task_cleanroom_v6}
+      PB_DOCKER_CPUS: ${PB_DOCKER_CPUS:-20}
+      PB_DOCKER_MEMORY: ${PB_DOCKER_MEMORY:-60g}
+      PB_WALL_TIME_SECONDS: ${PB_WALL_TIME_SECONDS:-21600}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      KIMI_RESPONSES_BASE_URL: ${KIMI_RESPONSES_BASE_URL:-}
+      KIMI_K3_MODEL: ${KIMI_K3_MODEL:-}
+      KIMI_API_KEY: ${KIMI_API_KEY:-}
+      DEEPSEEK_RESPONSES_BASE_URL: ${DEEPSEEK_RESPONSES_BASE_URL:-}
+      DEEPSEEK_V4_FLASH_MODEL: ${DEEPSEEK_V4_FLASH_MODEL:-}
+      DEEPSEEK_V4_PRO_MODEL: ${DEEPSEEK_V4_PRO_MODEL:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./configs:/app/configs:ro
+      - ./prompts:/app/prompts:ro
+      - ./runs:/runs
+
+  codex-assets:
+    image: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
+    build:
+      context: .
+      dockerfile: docker/codex.Dockerfile
+      args:
+        CODEX_VERSION: ${CODEX_VERSION:-0.147.0}
+
+  proxy:
+    image: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
+    build:
+      context: .
+      dockerfile: docker/proxy.Dockerfile
