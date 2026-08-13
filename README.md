@@ -131,6 +131,8 @@ profiles:
     reasoning_summary: none
 ```
 
+`reasoning_effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。具体等级是否生效取决于所选模型及 Responses 适配器是否支持；不填写时使用模型或适配器的默认值。
+
 把 `MY_MODEL_API_KEY` 添加到 `.env`。运行器会读取该文件，但不会把它复制到任务镜像或输出目录中。
 
 可选配置字段包括：

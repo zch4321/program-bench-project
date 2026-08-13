@@ -55,6 +55,24 @@ profiles:
         load_profile(config, "model", {"API_KEY": "secret"})
 
 
+def test_load_profile_accepts_max_reasoning_effort(tmp_path: Path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+profiles:
+  model:
+    model: model-1
+    base_url: https://adapter.example/v1
+    api_key_env: API_KEY
+    reasoning_effort: max
+"""
+    )
+
+    profile = load_profile(config, "model", {"API_KEY": "secret"})
+
+    assert profile.reasoning_effort == "max"
+
+
 def test_load_profile_rejects_chatty_invalid_url(tmp_path: Path) -> None:
     config = tmp_path / "models.yaml"
     config.write_text(

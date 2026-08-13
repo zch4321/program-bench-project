@@ -16,7 +16,7 @@ class ConfigError(ValueError):
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
 _REASONING_SUMMARIES = {"auto", "concise", "detailed", "none"}
 _SECRET_KEY_PATTERN = re.compile(
     r"key|token|secret|password|authorization", re.IGNORECASE
