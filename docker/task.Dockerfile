@@ -1,7 +1,7 @@
-ARG CODEX_ASSET_IMAGE=scratch
+ARG AGENT_ASSET_IMAGE=scratch
 ARG TASK_IMAGE=scratch
 
-FROM ${CODEX_ASSET_IMAGE} AS codex
+FROM ${AGENT_ASSET_IMAGE} AS agent
 FROM ${TASK_IMAGE}
 
-COPY --from=codex /opt/codex/ /opt/codex/
+COPY --from=agent /opt/ /opt/

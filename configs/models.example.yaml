@@ -15,12 +15,17 @@ profiles:
   deepseek-v4-flash:
     model: ${DEEPSEEK_V4_FLASH_MODEL}
     base_url: ${DEEPSEEK_RESPONSES_BASE_URL}
+    # If the Responses endpoint does not also serve Chat Completions, set:
+    # chat_base_url: https://api.deepseek.com/v1
     api_key_env: DEEPSEEK_API_KEY
+    reasoning_effort: high
     reasoning_summary: none
 
   deepseek-v4-pro:
     model: ${DEEPSEEK_V4_PRO_MODEL}
     base_url: ${DEEPSEEK_RESPONSES_BASE_URL}
+    # chat_base_url: https://api.deepseek.com/v1
     api_key_env: DEEPSEEK_API_KEY
+    reasoning_effort: max
     reasoning_summary: none
 

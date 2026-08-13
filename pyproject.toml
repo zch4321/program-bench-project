@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "programbench-codex-runner"
 version = "0.1.0"
-description = "Run Codex CLI as a reproducible ProgramBench inference harness"
+description = "Run agent harnesses reproducibly against ProgramBench"
 requires-python = ">=3.11"
 dependencies = [
   "programbench==1.2.4",

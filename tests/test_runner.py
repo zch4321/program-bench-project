@@ -6,8 +6,11 @@ import pytest
 from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.runner import (
     _prepare_run_manifest,
+    _proxy_env_file,
+    _summarize_dsh,
     _start_task,
     codex_exec_args,
+    dsh_exec_args,
     evaluate_run,
     instance_image,
     select_instances,
@@ -56,6 +59,64 @@ def test_codex_command_is_noninteractive_and_does_not_receive_upstream_key() -> 
     assert "proxy-token" in rendered
 
 
+def test_dsh_command_is_headless_and_does_not_receive_upstream_key() -> None:
+    args = dsh_exec_args("task", _profile(), "proxy-token", "solve the task")
+    rendered = " ".join(args)
+
+    assert "/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js" in args
+    assert "--profile headless" in rendered
+    assert "--patch /opt/dsh/programbench.cordis.patch.yml" in rendered
+    assert "DSH_PERMISSION_MODE=danger-full-access" in args
+    assert "DSH_TELEMETRY_DISABLED=1" in args
+    assert "upstream-secret" not in rendered
+    assert "DEEPSEEK_API_KEY=proxy-token" in args
+    assert args[-1] == "solve the task"
+
+
+def test_chat_proxy_uses_profile_chat_base_url() -> None:
+    profile = replace(_profile(), chat_base_url="https://chat.example/v1")
+    env_file = _proxy_env_file(profile, "proxy-token", "chat_completions")
+    try:
+        values = dict(
+            line.split("=", 1) for line in env_file.read_text().splitlines()
+        )
+    finally:
+        env_file.unlink()
+
+    assert values["PB_PROXY_API_MODE"] == "chat_completions"
+    assert values["UPSTREAM_BASE_URL"] == "https://chat.example/v1"
+    assert values["UPSTREAM_API_KEY"] == "upstream-secret"
+
+
+def test_dsh_summary_aggregates_session_usage(tmp_path: Path) -> None:
+    instance_dir = tmp_path / "instance"
+    session_dir = instance_dir / "dsh-sessions" / "project" / "session"
+    session_dir.mkdir(parents=True)
+    (instance_dir / "instance.dsh.stdout.log").write_text("done\n")
+    (instance_dir / "instance.dsh.stderr.log").write_text("")
+    (session_dir / "session.jsonl").write_text(
+        '\n'.join(
+            [
+                '{"type":"session","version":0}',
+                '{"type":"assistant/message","data":{"usage":'
+                '{"inputTokens":10,"cacheReadTokens":4,"outputTokens":6,'
+                '"reasoningTokens":3}}}',
+            ]
+        )
+        + "\n"
+    )
+
+    summary = _summarize_dsh(instance_dir)
+
+    assert summary["final_message"] == "done"
+    assert summary["usage"] == {
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 6,
+        "reasoning_output_tokens": 3,
+    }
+
+
 def test_start_task_creates_codex_home_before_codex_runs() -> None:
     class RecordingDocker:
         def __init__(self) -> None:
@@ -81,6 +142,41 @@ def test_start_task_creates_codex_home_before_codex_runs() -> None:
         "mkdir",
         "-p",
         "/tmp/pb-codex-home",
+    ] in docker.calls
+
+
+def test_start_task_creates_dsh_home_for_dsh_runs() -> None:
+    class RecordingDocker:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, args: list[str], **kwargs: object) -> None:
+            self.calls.append(args)
+
+    docker = RecordingDocker()
+    runtime = type(
+        "Runtime",
+        (),
+        {"docker_cpus": 1, "docker_memory": "1g"},
+    )()
+
+    _start_task(
+        docker,
+        runtime,
+        "task:latest",
+        "task-name",
+        "network-name",
+        "dsh",
+    )
+
+    assert [
+        "exec",
+        "--user",
+        "agent",
+        "task-name",
+        "mkdir",
+        "-p",
+        "/tmp/pb-dsh-home",
     ] in docker.calls
 
 
@@ -126,6 +222,33 @@ def test_run_manifest_rejects_mixed_model_runs(tmp_path: Path) -> None:
             replace(_profile(), model="model-2"),
             runtime,
         )
+
+
+def test_run_manifest_rejects_mixed_harnesses(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("task")
+    runtime = RuntimeConfig(
+        project_root=tmp_path,
+        output_root=tmp_path,
+        prompt_path=prompt,
+        task_dockerfile=tmp_path / "task.Dockerfile",
+        codex_asset_image="codex:1",
+        proxy_image="proxy:1",
+        task_image_org="programbench",
+        task_image_tag="task_cleanroom_v6",
+        docker_cpus=1,
+        docker_memory="1g",
+        wall_time_seconds=60,
+        codex_version="1",
+        programbench_version="1",
+        dsh_asset_image="dsh:1",
+        dsh_version="1",
+    )
+    instances = [{"instance_id": "owner__repo.abc1234"}]
+    _prepare_run_manifest(tmp_path, instances, _profile(), runtime, "codex")
+
+    with pytest.raises(ValueError, match="different harness"):
+        _prepare_run_manifest(tmp_path, instances, _profile(), runtime, "dsh")
 
 
 def test_run_manifest_rejects_different_task_image_namespace(tmp_path: Path) -> None:

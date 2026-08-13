@@ -1,20 +1,22 @@
-# ProgramBench + Codex CLI 测试工具
+# ProgramBench Agent Harness 测试工具
 
-本仓库使用 Codex CLI 构建一套可复现的 ProgramBench 推理测试框架。它会把每个任务的工作目录打包成 `submission.tar.gz`，并可调用 ProgramBench 官方评测器完成评分。
+本仓库使用 Codex CLI 或 DeepSeek 官方 Harness 构建可复现的 ProgramBench 推理测试框架。它会把每个任务的工作目录打包成 `submission.tar.gz`，并可调用 ProgramBench 官方评测器完成评分。
 
 推理链路如下：
 
 ```text
-Responses API
-     ↑
-受限代理（仅开放 Responses 路径，并阻止远程工具）
-     ↑
+模型 API（Codex: Responses / DSH: Chat Completions）
+                    ↑
+受限代理（每次只开放所选协议，并阻止远程工具）
+                    ↑
 无公网出口的 Docker 内部网络
-     ↑
-ProgramBench 官方 cleanroom 镜像 + Codex CLI + 无特权 `agent` 用户
+                    ↑
+ProgramBench 官方 cleanroom 镜像 + 所选 harness + 无特权 `agent` 用户
 ```
 
-Codex 可以正常使用本地 shell 和文件编辑工具。对于每个测试实例，本工具都会保留 Codex 的 JSONL 事件流、标准错误输出、最终回复、Token 用量、代理日志、运行元数据及提交压缩包。
+推理端通过 `--harness codex|dsh` 选择，默认仍为 `codex`。`dsh` 使用固定版本的 DeepSeek Harness `0.1.0-rc.6` 及其官方一次性无头入口 `dsh --profile headless`；它不会启动 Web UI 或监听端口。上游目前仍标记为 developer preview，因此升级版本时应重新执行集成 smoke 和基准对照。
+
+两个 harness 都可以正常使用本地 shell 和文件编辑工具。对于每个测试实例，本工具都会保留 harness 的原始轨迹、标准输出/错误输出、最终回复、Token 用量、代理日志、运行元数据及提交压缩包。
 
 ## 环境要求
 
@@ -56,6 +58,24 @@ cp configs/models.example.yaml configs/models.yaml
   --run-name sol-hyperfine \
   --eval-workers 1
 ```
+
+使用同一个 DeepSeek v4 profile 对照两个 harness：
+
+```bash
+./pb run \
+  --harness codex \
+  --profile deepseek-v4-pro \
+  --instance sharkdp__hyperfine.327d5f4 \
+  --run-name v4-pro-codex-hyperfine
+
+./pb run \
+  --harness dsh \
+  --profile deepseek-v4-pro \
+  --instance sharkdp__hyperfine.327d5f4 \
+  --run-name v4-pro-dsh-hyperfine
+```
+
+两次运行应保持 profile、任务选择、提示词、资源和评测参数一致。Harness 自己的系统提示和工具集正是需要测量的变量；DSH 的会话标题模型调用已禁用，避免为无头评测额外消耗一次请求。
 
 运行结果会保存在宿主机的 `runs/sol-hyperfine/` 目录中。
 
@@ -132,7 +152,7 @@ cp configs/models.example.yaml configs/models.yaml
 ./pb infer --profile sol --all --workers 2 --run-name sol-full
 ```
 
-比较不同模型时，请确保所有模型使用完全相同的任务选择、提示词、Codex 版本、资源限制和推理设置。
+比较不同模型或 harness 时，请确保两边使用完全相同的任务选择、提示词、对应 harness 版本、资源限制和推理设置。
 
 ## 模型配置
 
@@ -143,7 +163,7 @@ cp configs/models.example.yaml configs/models.yaml
 - `deepseek-v4-flash`
 - `deepseek-v4-pro`
 
-Codex 自定义模型提供方目前要求使用 OpenAI Responses 协议。因此，Kimi 和 DeepSeek 配置中的 URL 必须指向实现了 Responses 协议的端点或适配器，并支持流式响应及 Codex 工具调用条目。仅兼容 Chat Completions 的 URL 无法使用。
+Codex 自定义模型提供方要求 OpenAI Responses 协议。DeepSeek Harness 使用官方 DeepSeek Chat Completions 协议。`base_url` 配置 Responses 端点；如果同一个地址也提供 `/chat/completions`，DSH 会直接复用它，否则通过可选的 `chat_base_url` 指定 Chat Completions 地址。两种协议都经过任务专属的受限代理，模型凭证不会进入任务容器。
 
 配置示例：
 
@@ -152,12 +172,13 @@ profiles:
   my-model:
     model: provider-model-id
     base_url: https://responses-adapter.example/v1
+    chat_base_url: https://chat-api.example/v1  # 仅 DSH 需要，可省略
     api_key_env: MY_MODEL_API_KEY
     reasoning_effort: high
     reasoning_summary: none
 ```
 
-`reasoning_effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。具体等级是否生效取决于所选模型及 Responses 适配器是否支持；不填写时使用模型或适配器的默认值。
+`reasoning_effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。具体等级是否生效取决于所选模型及协议适配器是否支持；当前 DSH thinking 模式只接受 `high` 或 `max`，未填写时使用 `high`。
 
 把 `MY_MODEL_API_KEY` 添加到 `.env`。运行器会读取该文件，但不会把它复制到任务镜像或输出目录中。
 
@@ -167,6 +188,7 @@ profiles:
 - `supports_reasoning_summaries`
 - `service_tier`
 - `auth_header` 和 `auth_scheme`
+- `chat_base_url`：DSH 使用的 Chat Completions 地址；默认复用 `base_url`
 - `headers` 和 `headers_from_env`
 - `query_params`
 - `codex_config`：额外的 Codex TOML 配置项
@@ -184,6 +206,9 @@ runs/<run-name>/
     ├── submission.tar.gz
     ├── <instance-id>.codex.jsonl
     ├── <instance-id>.codex.stderr.log
+    ├── <instance-id>.dsh.stdout.log      # 使用 DSH 时
+    ├── <instance-id>.dsh.stderr.log      # 使用 DSH 时
+    ├── dsh-sessions/                     # 使用 DSH 时，原始 JSONL 轨迹
     ├── final.txt
     ├── metadata.json
     ├── proxy.log
@@ -194,10 +219,11 @@ runs/<run-name>/
 
 ## 可复现性与隔离措施
 
-- 默认固定使用 ProgramBench `1.2.4` 和 Codex CLI `0.147.0`。
+- 默认固定使用 ProgramBench `1.2.4`、Codex CLI `0.147.0` 和 DeepSeek Harness `0.1.0-rc.6`。
 - 推理使用官方 `task_cleanroom_v6` 镜像，并以移除了 `SYS_PTRACE` 权限的无特权 `agent` 用户运行。
-- 每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：它仅接受 `/responses` 和 `/responses/compact`，拒绝托管工具及网页工具，并且只会把请求转发到一个固定的上游 URL。
+- 每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：Codex 运行时仅接受 Responses 路径，DSH 运行时仅接受 Chat Completions 路径，并且只会把请求转发到一个固定的上游 URL。
 - Codex 网页搜索和子代理功能均被禁用；用户配置及规则不会加载；会话为临时会话；完整 JSONL 运行轨迹会被保存。
+- DSH 使用官方 headless profile 和原生工具模式，关闭网页搜索、遥测和标题模型调用；会话以可直接读取的 JSONL 保存，元数据汇总主代理和子代理的 token 用量。
 - `submission.tar.gz` 由任务容器内的 `agent` 用户创建，并排除参考程序 `./executable`、`.git` 和 Codex 状态文件。
 
 仅在调试时使用 `--keep-containers`。该选项会保留代理容器，而代理容器的环境变量中包含所选上游服务的凭证；调试结束后请及时删除它。
@@ -205,5 +231,8 @@ runs/<run-name>/
 官方参考资料：
 
 - [ProgramBench 使用指南](https://github.com/facebookresearch/ProgramBench/blob/main/docs/README.md)
+- [DeepSeek Harness CLI 与无头模式](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md)
+- [DeepSeek Harness 命令行参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/reference/README.md)
+- [DeepSeek 官方 LLM adapter](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-deepseek/README.md)
 - [Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode)
 - [Codex 自定义模型提供方](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)

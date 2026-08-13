@@ -73,6 +73,25 @@ profiles:
     assert profile.reasoning_effort == "max"
 
 
+def test_load_profile_accepts_separate_chat_base_url(tmp_path: Path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+profiles:
+  model:
+    model: model-1
+    base_url: https://responses.example/v1
+    chat_base_url: https://chat.example/v1/
+    api_key_env: API_KEY
+"""
+    )
+
+    profile = load_profile(config, "model", {"API_KEY": "secret"})
+
+    assert profile.chat_base_url == "https://chat.example/v1"
+    assert profile.redacted()["chat_base_url"] == "https://chat.example/v1"
+
+
 def test_load_profile_rejects_chatty_invalid_url(tmp_path: Path) -> None:
     config = tmp_path / "models.yaml"
     config.write_text(

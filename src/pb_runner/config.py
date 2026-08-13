@@ -70,6 +70,7 @@ class ModelProfile:
     base_url: str
     api_key_env: str
     api_key: str = field(repr=False)
+    chat_base_url: str | None = None
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     context_window: int | None = None
@@ -86,6 +87,11 @@ class ModelProfile:
             "profile": self.name,
             "model": self.model,
             "base_url": self.base_url,
+            **(
+                {"chat_base_url": self.chat_base_url}
+                if self.chat_base_url is not None
+                else {}
+            ),
             "api_key_env": self.api_key_env,
             "reasoning_effort": self.reasoning_effort,
             "reasoning_summary": self.reasoning_summary,
@@ -139,6 +145,27 @@ def load_profile(
         raise ConfigError(
             f"Profile '{name}' base_url must not contain credentials, a query, or a fragment"
         )
+    chat_base_url = raw.get("chat_base_url")
+    if chat_base_url is not None:
+        chat_base_url = str(chat_base_url).rstrip("/")
+        parsed_chat_url = urlparse(chat_base_url)
+        if (
+            parsed_chat_url.scheme not in {"http", "https"}
+            or not parsed_chat_url.netloc
+        ):
+            raise ConfigError(
+                f"Profile '{name}' has an invalid chat_base_url: {chat_base_url!r}"
+            )
+        if (
+            parsed_chat_url.query
+            or parsed_chat_url.fragment
+            or parsed_chat_url.username
+            or parsed_chat_url.password
+        ):
+            raise ConfigError(
+                f"Profile '{name}' chat_base_url must not contain credentials, "
+                "a query, or a fragment"
+            )
     if not api_key_env:
         raise ConfigError(f"Profile '{name}' has no api_key_env")
     api_key = environment.get(api_key_env, "")
@@ -186,6 +213,7 @@ def load_profile(
         base_url=base_url,
         api_key_env=api_key_env,
         api_key=api_key,
+        chat_base_url=chat_base_url,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
         context_window=context_window,
@@ -216,6 +244,8 @@ class RuntimeConfig:
     wall_time_seconds: int
     codex_version: str
     programbench_version: str
+    dsh_asset_image: str = "programbench-dsh-assets:0.1.0-rc.6"
+    dsh_version: str = "0.1.0-rc.6"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> RuntimeConfig:
@@ -254,4 +284,8 @@ class RuntimeConfig:
             wall_time_seconds=int(environment.get("PB_WALL_TIME_SECONDS", "21600")),
             codex_version=environment.get("CODEX_VERSION", "0.147.0"),
             programbench_version=environment.get("PROGRAMBENCH_VERSION", "1.2.4"),
+            dsh_asset_image=environment.get(
+                "PB_DSH_ASSET_IMAGE", "programbench-dsh-assets:0.1.0-rc.6"
+            ),
+            dsh_version=environment.get("DSH_VERSION", "0.1.0-rc.6"),
         )
