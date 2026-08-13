@@ -6,6 +6,7 @@ import pytest
 from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.runner import (
     _prepare_run_manifest,
+    _start_task,
     codex_exec_args,
     evaluate_run,
     instance_image,
@@ -53,6 +54,34 @@ def test_codex_command_is_noninteractive_and_does_not_receive_upstream_key() -> 
     assert "agents.enabled=false" in args
     assert "upstream-secret" not in rendered
     assert "proxy-token" in rendered
+
+
+def test_start_task_creates_codex_home_before_codex_runs() -> None:
+    class RecordingDocker:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, args: list[str], **kwargs: object) -> None:
+            self.calls.append(args)
+
+    docker = RecordingDocker()
+    runtime = type(
+        "Runtime",
+        (),
+        {"docker_cpus": 1, "docker_memory": "1g"},
+    )()
+
+    _start_task(docker, runtime, "task:latest", "task-name", "network-name")
+
+    assert [
+        "exec",
+        "--user",
+        "agent",
+        "task-name",
+        "mkdir",
+        "-p",
+        "/tmp/pb-codex-home",
+    ] in docker.calls
 
 
 def test_select_instances_excludes_packaged_test_fixture(monkeypatch) -> None:

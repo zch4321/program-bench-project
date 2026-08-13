@@ -294,6 +294,17 @@ def _start_task(
             "--user",
             "agent",
             task_name,
+            "mkdir",
+            "-p",
+            "/tmp/pb-codex-home",
+        ]
+    )
+    docker.run(
+        [
+            "exec",
+            "--user",
+            "agent",
+            task_name,
             "git",
             "config",
             "user.name",
