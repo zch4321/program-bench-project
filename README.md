@@ -1,58 +1,47 @@
-# ProgramBench + Codex CLI harness
+# ProgramBench + Codex CLI 测试工具
 
-This repository runs Codex CLI as a reproducible ProgramBench inference harness,
-packages each workspace as `submission.tar.gz`, and can invoke the official
-ProgramBench evaluator.
+本仓库使用 Codex CLI 构建一套可复现的 ProgramBench 推理测试框架。它会把每个任务的工作目录打包成 `submission.tar.gz`，并可调用 ProgramBench 官方评测器完成评分。
 
-The inference boundary is:
+推理链路如下：
 
 ```text
 Responses API
-     ^
-restricted proxy (only Responses paths; remote tools blocked)
-     ^
-internal Docker network with no public egress
-     ^
-official ProgramBench cleanroom image + Codex CLI + unprivileged `agent` user
+     ↑
+受限代理（仅开放 Responses 路径，并阻止远程工具）
+     ↑
+无公网出口的 Docker 内部网络
+     ↑
+ProgramBench 官方 cleanroom 镜像 + Codex CLI + 无特权 `agent` 用户
 ```
 
-Codex receives the normal local shell/editing tools. Its JSONL event stream,
-stderr, final message, token usage, proxy log, metadata, and submission archive
-are retained for every instance.
+Codex 可以正常使用本地 shell 和文件编辑工具。对于每个测试实例，本工具都会保留 Codex 的 JSONL 事件流、标准错误输出、最终回复、Token 用量、代理日志、运行元数据及提交压缩包。
 
-## Requirements
+## 环境要求
 
-- Linux x86_64/amd64 server. ProgramBench's official images do not run natively
-  on ARM, macOS, or Windows.
-- Docker Engine with the Compose v2 plugin.
-- Internet access on the host for pulling images, model API calls, and evaluation
-  test blobs. Inference task containers themselves have no general internet.
-- No GPU is needed when models are accessed by API.
+- Linux x86_64/amd64 服务器。ProgramBench 官方镜像无法直接在 ARM、macOS 或 Windows 上运行。
+- 已安装 Docker Engine 和 Compose v2 插件。
+- 宿主机可以访问互联网，以便拉取镜像、调用模型 API 和下载评测数据。执行推理的任务容器本身无法访问普通公网。
+- 通过 API 调用模型时不需要 GPU。
 
-The defaults mirror the published baseline envelope: 20 CPUs, 60 GB memory, and
-a six-hour wall-time limit per inference container. Override these in `.env` or
-with `--cpus`, `--memory`, and `--wall-time`. Each concurrent worker needs its own
-resource allocation. Running all 200 tasks also requires substantial disk space,
-so start with one task.
+默认资源限制与已发布的基线环境一致：每个推理容器使用 20 个 CPU、60 GB 内存，最长运行 6 小时。你可以在 `.env` 中修改这些设置，也可以通过 `--cpus`、`--memory` 和 `--wall-time` 参数覆盖。每个并发 worker 都需要一份独立的资源配额。完整运行全部 200 个任务还需要大量磁盘空间，因此建议先从单个任务开始。
 
-## Quick start
+## 快速开始
 
-Create local configuration files:
+创建本地配置文件：
 
 ```bash
 cp .env.example .env
 cp configs/models.example.yaml configs/models.yaml
 ```
 
-Put API keys in `.env`. Do not commit that file. Then build the three local
-images and check the installation:
+把 API Key 填入 `.env`，不要提交该文件。然后构建三个本地镜像并检查安装情况：
 
 ```bash
 ./pb setup
 ./pb doctor --profile sol
 ```
 
-Run the typical `hyperfine` instance and evaluate it:
+运行典型的 `hyperfine` 实例并进行评测：
 
 ```bash
 ./pb run \
@@ -62,9 +51,9 @@ Run the typical `hyperfine` instance and evaluate it:
   --eval-workers 1
 ```
 
-Results appear on the host under `runs/sol-hyperfine/`.
+运行结果会保存在宿主机的 `runs/sol-hyperfine/` 目录中。
 
-To separate the expensive inference and evaluation stages:
+如需把耗时较长的推理和评测拆开执行：
 
 ```bash
 ./pb infer \
@@ -75,13 +64,11 @@ To separate the expensive inference and evaluation stages:
 ./pb eval sol-hyperfine
 ```
 
-Existing submissions are skipped. Pass `--redo` to run them again; the previous
-instance directory is renamed rather than deleted.
+已有提交会被自动跳过。传入 `--redo` 可以重新运行；旧的实例目录会被重命名保留，而不是直接删除。
 
-## Uploading to a server
+## 上传到服务器
 
-Upload the repository without local secrets or generated runs, then create the
-server-side `.env` there:
+上传仓库时排除本地密钥和已生成的运行结果，然后在服务器上创建 `.env`：
 
 ```bash
 rsync -az \
@@ -98,49 +85,41 @@ cp .env.example .env
 cp configs/models.example.yaml configs/models.yaml
 ```
 
-Fill the server's `.env`, then run `./pb setup` and `./pb doctor --profile sol`.
-Do not send a private key or password in chat. If you want this repository set up
-remotely, provide an SSH host already available through your local SSH config (or
-the host, user, port, and path to a local key), plus whether Docker may be
-installed and which model profile should be tested first.
+填写服务器上的 `.env`，然后运行 `./pb setup` 和 `./pb doctor --profile sol`。不要在聊天中发送私钥或密码。如果希望远程完成部署，请提供本机 SSH 配置中已经可用的主机别名；也可以提供主机地址、用户名、端口和本地私钥路径。同时请说明是否允许安装 Docker，以及准备先测试哪个模型配置。
 
-## Selecting tasks
+## 选择测试任务
 
 ```bash
-# Browse all official instances
+# 查看全部官方测试实例
 ./pb list
 
-# Regex selection
+# 使用正则表达式筛选
 ./pb list --filter '^sharkdp__'
 
-# First five tasks in the official ordering
+# 按官方顺序运行前五个任务
 ./pb infer --profile sol --slice 0:5 --run-name sol-first-five
 
-# Parallel inference (resource usage multiplies by the worker count)
+# 并行推理（资源用量会随 worker 数量成倍增加）
 ./pb infer --profile sol --slice 0:5 --workers 2 --run-name sol-first-five
 
-# The complete benchmark requires an explicit cost/scope acknowledgement
+# 完整基准测试必须显式确认成本和执行范围
 ./pb infer --profile sol --all --workers 2 --run-name sol-full
 ```
 
-Use the exact same selection, prompt, Codex version, resource limits, and
-reasoning settings for every model comparison.
+比较不同模型时，请确保所有模型使用完全相同的任务选择、提示词、Codex 版本、资源限制和推理设置。
 
-## Model profiles
+## 模型配置
 
-Profiles live in `configs/models.yaml`. The included template defines:
+模型配置位于 `configs/models.yaml`。随附模板中定义了以下配置：
 
 - `sol`
 - `kimi-k3`
 - `deepseek-v4-flash`
 - `deepseek-v4-pro`
 
-Codex custom providers currently require the OpenAI Responses protocol. The Kimi
-and DeepSeek profile URLs must therefore point to endpoints or adapters that
-implement Responses, including streaming and Codex tool-call items. A Chat
-Completions-compatible URL alone is not sufficient.
+Codex 自定义模型提供方目前要求使用 OpenAI Responses 协议。因此，Kimi 和 DeepSeek 配置中的 URL 必须指向实现了 Responses 协议的端点或适配器，并支持流式响应及 Codex 工具调用条目。仅兼容 Chat Completions 的 URL 无法使用。
 
-Example profile:
+配置示例：
 
 ```yaml
 profiles:
@@ -152,23 +131,21 @@ profiles:
     reasoning_summary: none
 ```
 
-Add `MY_MODEL_API_KEY` to `.env`; the runner loads that file without copying it
-into either the task image or the output directory.
+把 `MY_MODEL_API_KEY` 添加到 `.env`。运行器会读取该文件，但不会把它复制到任务镜像或输出目录中。
 
-Optional profile fields are:
+可选配置字段包括：
 
 - `context_window`
 - `supports_reasoning_summaries`
 - `service_tier`
-- `auth_header` and `auth_scheme`
-- `headers` and `headers_from_env`
+- `auth_header` 和 `auth_scheme`
+- `headers` 和 `headers_from_env`
 - `query_params`
-- `codex_config` for additional Codex TOML overrides
+- `codex_config`：额外的 Codex TOML 配置项
 
-API keys are passed to the restricted proxy, not to the task container. Run
-metadata contains only the API-key environment variable name.
+API Key 只会传递给受限代理，不会进入任务容器。运行元数据中仅记录保存 API Key 的环境变量名称。
 
-## Output layout
+## 输出目录结构
 
 ```text
 runs/<run-name>/
@@ -182,31 +159,23 @@ runs/<run-name>/
     ├── final.txt
     ├── metadata.json
     ├── proxy.log
-    └── <instance-id>.eval.json       # after evaluation
+    └── <instance-id>.eval.json       # 评测完成后生成
 ```
 
-`programbench info` is the source of truth for the final score; `./pb eval`
-invokes it after a successful official evaluation.
+最终分数以 `programbench info` 的输出为准；官方评测成功完成后，`./pb eval` 会自动调用该命令。
 
-## Reproducibility and isolation
+## 可复现性与隔离措施
 
-- ProgramBench is pinned to `1.2.4` and Codex CLI to `0.147.0` by default.
-- Inference uses official `task_cleanroom_v6` images and the unprivileged
-  `agent` user with `SYS_PTRACE` removed.
-- Each task gets a dedicated Docker `--internal` network. The only dual-homed
-  container is a read-only proxy that accepts `/responses` and
-  `/responses/compact`, rejects hosted/web tools, and forwards to one fixed
-  upstream URL.
-- Codex web search and subagents are disabled, user configuration and rules are
-  ignored, sessions are ephemeral, and the complete JSONL trajectory is saved.
-- `submission.tar.gz` is created inside the task as `agent`; the reference
-  `./executable`, `.git`, and Codex state are excluded.
+- 默认固定使用 ProgramBench `1.2.4` 和 Codex CLI `0.147.0`。
+- 推理使用官方 `task_cleanroom_v6` 镜像，并以移除了 `SYS_PTRACE` 权限的无特权 `agent` 用户运行。
+- 每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：它仅接受 `/responses` 和 `/responses/compact`，拒绝托管工具及网页工具，并且只会把请求转发到一个固定的上游 URL。
+- Codex 网页搜索和子代理功能均被禁用；用户配置及规则不会加载；会话为临时会话；完整 JSONL 运行轨迹会被保存。
+- `submission.tar.gz` 由任务容器内的 `agent` 用户创建，并排除参考程序 `./executable`、`.git` 和 Codex 状态文件。
 
-Use `--keep-containers` only for debugging. It retains a proxy container whose
-environment contains the selected upstream credential; remove it when finished.
+仅在调试时使用 `--keep-containers`。该选项会保留代理容器，而代理容器的环境变量中包含所选上游服务的凭证；调试结束后请及时删除它。
 
-Official references:
+官方参考资料：
 
-- [ProgramBench usage guide](https://github.com/facebookresearch/ProgramBench/blob/main/docs/README.md)
-- [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
-- [Codex custom model providers](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)
+- [ProgramBench 使用指南](https://github.com/facebookresearch/ProgramBench/blob/main/docs/README.md)
+- [Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode)
+- [Codex 自定义模型提供方](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)
