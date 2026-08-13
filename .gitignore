@@ -9,3 +9,5 @@ runs/
 dist/
 build/
 *.egg-info/
+.tmp
+.idea
