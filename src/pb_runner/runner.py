@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -11,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +26,7 @@ from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.docker_cli import DockerClient
 
 _PRINT_LOCK = threading.Lock()
+_CODEX_HOME = "/tmp/pb-codex-home"
 
 
 def _print(message: str) -> None:
@@ -62,9 +65,20 @@ def _toml_literal(value: Any) -> str:
     raise TypeError(f"Unsupported TOML value: {type(value).__name__}")
 
 
-def instance_image(
-    instance_id: str, tag: str, image_org: str = "programbench"
-) -> str:
+def _chatgpt_permission_configs() -> dict[str, Any]:
+    return {
+        "default_permissions": "pb_benchmark",
+        "projects": {"/workspace": {"trust_level": "untrusted"}},
+        "permissions.pb_benchmark": {
+            "extends": ":workspace",
+            "filesystem": {_CODEX_HOME: "deny"},
+            "network": {"enabled": False},
+        },
+        "allow_login_shell": False,
+    }
+
+
+def instance_image(instance_id: str, tag: str, image_org: str = "programbench") -> str:
     return f"{image_org.rstrip('/')}/{instance_id.replace('__', '_1776_')}:{tag}"
 
 
@@ -258,29 +272,51 @@ def _start_task(
     task_image: str,
     task_name: str,
     network_name: str,
+    chatgpt_auth_volume: str | None = None,
 ) -> None:
-    docker.run(
+    run_args = [
+        "run",
+        "--detach",
+        "--name",
+        task_name,
+        "--network",
+        network_name,
+        "--user",
+        "agent",
+        "--workdir",
+        "/workspace",
+        "--cpus",
+        str(runtime.docker_cpus),
+        "--memory",
+        runtime.docker_memory,
+        "--memory-swap",
+        runtime.docker_memory,
+        "--cap-drop",
+        "SYS_PTRACE",
+    ]
+    if chatgpt_auth_volume:
+        run_args.extend(
+            [
+                "--cap-add",
+                "SYS_ADMIN",
+                "--cap-add",
+                "SYS_CHROOT",
+                "--cap-add",
+                "SETUID",
+                "--cap-add",
+                "SETGID",
+                "--security-opt",
+                "seccomp=unconfined",
+                "--security-opt",
+                "apparmor=unconfined",
+                "--mount",
+                f"type=volume,source={chatgpt_auth_volume},target={_CODEX_HOME}",
+            ]
+        )
+    else:
+        run_args.extend(["--security-opt", "no-new-privileges"])
+    run_args.extend(
         [
-            "run",
-            "--detach",
-            "--name",
-            task_name,
-            "--network",
-            network_name,
-            "--user",
-            "agent",
-            "--workdir",
-            "/workspace",
-            "--cpus",
-            str(runtime.docker_cpus),
-            "--memory",
-            runtime.docker_memory,
-            "--memory-swap",
-            runtime.docker_memory,
-            "--cap-drop",
-            "SYS_PTRACE",
-            "--security-opt",
-            "no-new-privileges",
             "--entrypoint",
             "/bin/sh",
             task_image,
@@ -288,6 +324,7 @@ def _start_task(
             "while :; do sleep 3600; done",
         ]
     )
+    docker.run(run_args)
     docker.run(
         [
             "exec",
@@ -296,9 +333,40 @@ def _start_task(
             task_name,
             "mkdir",
             "-p",
-            "/tmp/pb-codex-home",
+            _CODEX_HOME,
         ]
     )
+    if chatgpt_auth_volume:
+        docker.run(
+            ["exec", "--user", "root", task_name, "chown", "-R", "agent", _CODEX_HOME]
+        )
+        docker.run(["exec", "--user", "root", task_name, "chmod", "700", _CODEX_HOME])
+        docker.run(
+            [
+                "exec",
+                "--user",
+                "root",
+                task_name,
+                "chmod",
+                "600",
+                f"{_CODEX_HOME}/auth.json",
+            ]
+        )
+        docker.run(
+            [
+                "exec",
+                "--user",
+                "agent",
+                task_name,
+                "test",
+                "-s",
+                f"{_CODEX_HOME}/auth.json",
+            ]
+        )
+        _verify_chatgpt_sandbox(docker, task_name)
+        # The Codex parent process needs OpenAI access. Model-generated commands
+        # remain offline under the permission profile assembled below.
+        docker.run(["network", "connect", "bridge", task_name])
     docker.run(
         [
             "exec",
@@ -327,18 +395,70 @@ def _start_task(
     )
 
 
+def _chatgpt_sandbox_args(task_name: str, command: list[str]) -> list[str]:
+    args = [
+        "exec",
+        "--user",
+        "agent",
+        "--workdir",
+        "/workspace",
+        "--env",
+        "CODEX_HOME=/tmp/pb-sandbox-probe-home",
+        task_name,
+        "/opt/codex/vendor/bin/codex",
+        "sandbox",
+        "--cd",
+        "/workspace",
+        "--permission-profile",
+        "pb_benchmark",
+    ]
+    for key, value in _chatgpt_permission_configs().items():
+        args.extend(["--config", f"{key}={_toml_literal(value)}"])
+    args.extend(["--", *command])
+    return args
+
+
+def _verify_chatgpt_sandbox(docker: DockerClient, task_name: str) -> None:
+    probe = "/workspace/.pb-sandbox-probe"
+    docker.run(
+        [
+            "exec",
+            "--user",
+            "agent",
+            task_name,
+            "mkdir",
+            "-p",
+            "/tmp/pb-sandbox-probe-home",
+        ]
+    )
+    try:
+        docker.run(
+            _chatgpt_sandbox_args(
+                task_name, ["/usr/bin/test", "!", "-r", f"{_CODEX_HOME}/auth.json"]
+            ),
+            timeout=30,
+        )
+        docker.run(
+            _chatgpt_sandbox_args(task_name, ["/usr/bin/touch", probe]),
+            timeout=30,
+        )
+        docker.run(["exec", "--user", "agent", task_name, "/usr/bin/test", "-f", probe])
+    except Exception as exc:
+        raise RuntimeError(
+            "Codex sandbox preflight failed; refusing to expose the OpenAI login "
+            "to an unsandboxed benchmark task"
+        ) from exc
+    finally:
+        docker.run(
+            ["exec", "--user", "agent", task_name, "/usr/bin/unlink", probe],
+            check=False,
+        )
+
+
 def codex_exec_args(
     task_name: str, profile: ModelProfile, proxy_token: str
 ) -> list[str]:
     configs: dict[str, Any] = {
-        "model_provider": "programbench_proxy",
-        "model_providers.programbench_proxy.name": "ProgramBench Responses proxy",
-        "model_providers.programbench_proxy.base_url": "http://model-proxy:8080/v1",
-        "model_providers.programbench_proxy.env_key": "PB_PROXY_TOKEN",
-        "model_providers.programbench_proxy.wire_api": "responses",
-        "model_providers.programbench_proxy.request_max_retries": 4,
-        "model_providers.programbench_proxy.stream_max_retries": 5,
-        "model_providers.programbench_proxy.stream_idle_timeout_ms": 900000,
         "web_search": "disabled",
         "agents.enabled": False,
         "analytics.enabled": False,
@@ -348,6 +468,19 @@ def codex_exec_args(
         "shell_environment_policy.inherit": "core",
         "shell_environment_policy.ignore_default_excludes": False,
     }
+    if profile.auth_mode == "api_key":
+        configs.update(
+            {
+                "model_provider": "programbench_proxy",
+                "model_providers.programbench_proxy.name": "ProgramBench Responses proxy",
+                "model_providers.programbench_proxy.base_url": "http://model-proxy:8080/v1",
+                "model_providers.programbench_proxy.env_key": "PB_PROXY_TOKEN",
+                "model_providers.programbench_proxy.wire_api": "responses",
+                "model_providers.programbench_proxy.request_max_retries": 4,
+                "model_providers.programbench_proxy.stream_max_retries": 5,
+                "model_providers.programbench_proxy.stream_idle_timeout_ms": 900000,
+            }
+        )
     if profile.reasoning_effort:
         configs["model_reasoning_effort"] = profile.reasoning_effort
     if profile.reasoning_summary:
@@ -361,6 +494,20 @@ def codex_exec_args(
     if profile.service_tier:
         configs["service_tier"] = profile.service_tier
     configs.update(profile.codex_config)
+    if profile.auth_mode == "chatgpt":
+        # These settings are deliberately applied after user-supplied Codex
+        # config. The profile loader also rejects older sandbox keys because
+        # their mere presence would disable permission-profile enforcement.
+        configs.update(
+            {
+                "approval_policy": "never",
+                "cli_auth_credentials_store": "file",
+                "forced_login_method": "chatgpt",
+                "web_search": "disabled",
+                "agents.enabled": False,
+                **_chatgpt_permission_configs(),
+            }
+        )
 
     args = [
         "exec",
@@ -370,27 +517,37 @@ def codex_exec_args(
         "--workdir",
         "/workspace",
         "--env",
-        f"PB_PROXY_TOKEN={proxy_token}",
+        f"CODEX_HOME={_CODEX_HOME}",
         "--env",
-        "CODEX_HOME=/tmp/pb-codex-home",
-        task_name,
-        "/opt/codex/vendor/bin/codex",
-        "exec",
-        "--model",
-        profile.model,
-        "--cd",
-        "/workspace",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--skip-git-repo-check",
-        "--json",
-        "--color",
-        "never",
-        "--output-last-message",
-        "/tmp/pb-final-message.txt",
+        "SSL_CERT_FILE=/opt/codex/ca-certificates.crt",
     ]
+    if profile.auth_mode == "api_key":
+        args.extend(["--env", f"PB_PROXY_TOKEN={proxy_token}"])
+    args.extend(
+        [
+            task_name,
+            "/opt/codex/vendor/bin/codex",
+            "exec",
+            "--strict-config",
+            "--model",
+            profile.model,
+            "--cd",
+            "/workspace",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--json",
+            "--color",
+            "never",
+            "--output-last-message",
+            "/tmp/pb-final-message.txt",
+        ]
+    )
+    if profile.auth_mode == "api_key":
+        args.insert(
+            args.index("--ephemeral"), "--dangerously-bypass-approvals-and-sandbox"
+        )
     for key, value in configs.items():
         args.extend(["--config", f"{key}={_toml_literal(value)}"])
     args.append("-")
@@ -485,6 +642,61 @@ def _summarize_jsonl(path: Path) -> dict[str, Any]:
     return {"usage": usage, "final_message": final_message, "errors": errors}
 
 
+def require_chatgpt_auth(runtime: RuntimeConfig) -> None:
+    try:
+        stat = runtime.openai_auth_path.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(
+            "OpenAI login is missing. Run './pb login', then verify it with "
+            "'./pb login status'."
+        ) from exc
+    if not runtime.openai_auth_path.is_file() or stat.st_size == 0:
+        raise ValueError(
+            f"OpenAI login file is empty or invalid: {runtime.openai_auth_path}. "
+            "Run './pb login' again."
+        )
+    try:
+        auth = json.loads(runtime.openai_auth_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            "OpenAI login file is not valid JSON. Run './pb login' again."
+        ) from exc
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    if (
+        not isinstance(auth, dict)
+        or auth.get("auth_mode") != "chatgpt"
+        or not isinstance(tokens, dict)
+        or not tokens.get("refresh_token")
+    ):
+        raise ValueError(
+            "OpenAI login is not a refreshable ChatGPT session. Run './pb logout', "
+            "then './pb login'."
+        )
+
+
+@contextlib.contextmanager
+def chatgpt_auth_lock(runtime: RuntimeConfig) -> Iterator[None]:
+    lock_path = runtime.openai_auth_path.parent / ".pb-run.lock"
+    try:
+        with lock_path.open("a") as handle:
+            os.chmod(lock_path, 0o600)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(
+                    "This OpenAI login volume is already being used by another "
+                    "ProgramBench inference run"
+                ) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot lock OpenAI login volume at {lock_path}: {exc}"
+        ) from exc
+
+
 def run_instance(
     instance: dict,
     run_dir: Path,
@@ -525,8 +737,20 @@ def run_instance(
                 network_name,
             ]
         )
-        _start_proxy(docker, runtime, profile, proxy_name, network_name, proxy_token)
-        _start_task(docker, runtime, task_image, task_name, network_name)
+        if profile.auth_mode == "api_key":
+            _start_proxy(
+                docker, runtime, profile, proxy_name, network_name, proxy_token
+            )
+            _start_task(docker, runtime, task_image, task_name, network_name)
+        else:
+            _start_task(
+                docker,
+                runtime,
+                task_image,
+                task_name,
+                network_name,
+                chatgpt_auth_volume=runtime.openai_auth_volume,
+            )
         _print(
             f"[{instance_id}] Codex running ({runtime.wall_time_seconds // 60} minute limit)"
         )
@@ -631,14 +855,18 @@ def _prepare_run_manifest(
         "output_root": str(runtime.output_root),
         "prompt_path": str(runtime.prompt_path),
         "task_dockerfile": str(runtime.task_dockerfile),
+        "openai_auth_path": str(runtime.openai_auth_path),
     }
     manifest_path = run_dir / "run.json"
     instance_ids = [instance["instance_id"] for instance in instances]
     if manifest_path.exists():
         existing = json.loads(manifest_path.read_text())
         existing_runtime = existing.get("runtime", {})
+        existing_profile = existing.get("profile")
+        if isinstance(existing_profile, dict) and "auth" not in existing_profile:
+            existing_profile = {**existing_profile, "auth": "api_key"}
         comparisons = {
-            "model profile": (existing.get("profile"), profile.redacted()),
+            "model profile": (existing_profile, profile.redacted()),
             "prompt": (existing.get("prompt_sha256"), prompt_sha256),
             "Codex version": (
                 existing_runtime.get("codex_version"),
@@ -707,24 +935,47 @@ def run_inference(
         raise ValueError("workers must be at least 1")
     if not instances:
         raise ValueError("No ProgramBench instances selected")
-    runtime.output_root.mkdir(parents=True, exist_ok=True)
-    _prepare_run_manifest(run_dir, instances, profile, runtime)
-    shutil.copy2(runtime.prompt_path, run_dir / "prompt.md")
-    _print(f"Run directory: {run_dir}")
-    _print(
-        f"Selected {len(instances)} instance(s), workers={options.workers}, profile={profile.name}"
+    if profile.auth_mode == "chatgpt":
+        if options.workers != 1:
+            raise ValueError(
+                "ChatGPT login uses one writable auth.json and requires --workers 1"
+            )
+        if options.keep_containers:
+            raise ValueError(
+                "--keep-containers is disabled for ChatGPT login because the task "
+                "container mounts the persistent login volume"
+            )
+        require_chatgpt_auth(runtime)
+    auth_lock = (
+        chatgpt_auth_lock(runtime)
+        if profile.auth_mode == "chatgpt"
+        else contextlib.nullcontext()
     )
-    if options.workers == 1:
-        return [
-            run_instance(instance, run_dir, profile, runtime, options)
-            for instance in instances
-        ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=options.workers) as executor:
-        futures = [
-            executor.submit(run_instance, instance, run_dir, profile, runtime, options)
-            for instance in instances
-        ]
-        return [future.result() for future in concurrent.futures.as_completed(futures)]
+    with auth_lock:
+        runtime.output_root.mkdir(parents=True, exist_ok=True)
+        _prepare_run_manifest(run_dir, instances, profile, runtime)
+        shutil.copy2(runtime.prompt_path, run_dir / "prompt.md")
+        _print(f"Run directory: {run_dir}")
+        _print(
+            f"Selected {len(instances)} instance(s), workers={options.workers}, profile={profile.name}"
+        )
+        if options.workers == 1:
+            return [
+                run_instance(instance, run_dir, profile, runtime, options)
+                for instance in instances
+            ]
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=options.workers
+        ) as executor:
+            futures = [
+                executor.submit(
+                    run_instance, instance, run_dir, profile, runtime, options
+                )
+                for instance in instances
+            ]
+            return [
+                future.result() for future in concurrent.futures.as_completed(futures)
+            ]
 
 
 def evaluate_run(

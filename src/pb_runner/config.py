@@ -18,6 +18,27 @@ class ConfigError(ValueError):
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
 _REASONING_SUMMARIES = {"auto", "concise", "detailed", "none"}
+_AUTH_MODES = {"api_key", "chatgpt"}
+_CHATGPT_RESERVED_CODEX_KEYS = {
+    "allow_login_shell",
+    "approval_policy",
+    "chatgpt_base_url",
+    "cli_auth_credentials_store",
+    "default_permissions",
+    "experimental_realtime_ws_base_url",
+    "forced_login_method",
+    "hooks",
+    "mcp_servers",
+    "model_provider",
+    "model_providers",
+    "notify",
+    "openai_base_url",
+    "otel",
+    "permissions",
+    "projects",
+    "sandbox_mode",
+    "sandbox_workspace_write",
+}
 _SECRET_KEY_PATTERN = re.compile(
     r"key|token|secret|password|authorization", re.IGNORECASE
 )
@@ -70,6 +91,7 @@ class ModelProfile:
     base_url: str
     api_key_env: str
     api_key: str = field(repr=False)
+    auth_mode: str = "api_key"
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     context_window: int | None = None
@@ -85,6 +107,7 @@ class ModelProfile:
         return {
             "profile": self.name,
             "model": self.model,
+            "auth": self.auth_mode,
             "base_url": self.base_url,
             "api_key_env": self.api_key_env,
             "reasoning_effort": self.reasoning_effort,
@@ -123,27 +146,53 @@ def load_profile(
 
     raw = _expand_env(profiles[name], environment)
     model = str(raw.get("model", "")).strip()
+    auth_mode = str(raw.get("auth", "api_key")).strip().lower()
     base_url = str(raw.get("base_url", "")).rstrip("/")
     api_key_env = str(raw.get("api_key_env", "")).strip()
     if not model:
         raise ConfigError(f"Profile '{name}' has no model")
-    parsed_url = urlparse(base_url)
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
-        raise ConfigError(f"Profile '{name}' has an invalid base_url: {base_url!r}")
-    if (
-        parsed_url.query
-        or parsed_url.fragment
-        or parsed_url.username
-        or parsed_url.password
-    ):
-        raise ConfigError(
-            f"Profile '{name}' base_url must not contain credentials, a query, or a fragment"
+    if auth_mode not in _AUTH_MODES:
+        raise ConfigError(f"Profile '{name}' auth must be one of {sorted(_AUTH_MODES)}")
+    if auth_mode == "api_key":
+        parsed_url = urlparse(base_url)
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+            raise ConfigError(f"Profile '{name}' has an invalid base_url: {base_url!r}")
+        if (
+            parsed_url.query
+            or parsed_url.fragment
+            or parsed_url.username
+            or parsed_url.password
+        ):
+            raise ConfigError(
+                f"Profile '{name}' base_url must not contain credentials, a query, or a fragment"
+            )
+        if not api_key_env:
+            raise ConfigError(f"Profile '{name}' has no api_key_env")
+        api_key = environment.get(api_key_env, "")
+        if not api_key:
+            raise ConfigError(f"Environment variable {api_key_env} is empty or unset")
+    else:
+        unsupported = sorted(
+            field_name
+            for field_name in (
+                "base_url",
+                "api_key_env",
+                "auth_header",
+                "auth_scheme",
+                "headers",
+                "headers_from_env",
+                "query_params",
+            )
+            if field_name in raw
         )
-    if not api_key_env:
-        raise ConfigError(f"Profile '{name}' has no api_key_env")
-    api_key = environment.get(api_key_env, "")
-    if not api_key:
-        raise ConfigError(f"Environment variable {api_key_env} is empty or unset")
+        if unsupported:
+            raise ConfigError(
+                f"Profile '{name}' uses ChatGPT login and must not set "
+                f"{', '.join(unsupported)}"
+            )
+        base_url = ""
+        api_key_env = ""
+        api_key = ""
 
     reasoning_effort = raw.get("reasoning_effort")
     if reasoning_effort is not None and reasoning_effort not in _REASONING_EFFORTS:
@@ -179,6 +228,17 @@ def load_profile(
     codex_config = raw.get("codex_config") or {}
     if not isinstance(codex_config, dict):
         raise ConfigError(f"Profile '{name}' codex_config must be a mapping")
+    if auth_mode == "chatgpt":
+        reserved = sorted(
+            str(key)
+            for key in codex_config
+            if str(key).split(".", 1)[0] in _CHATGPT_RESERVED_CODEX_KEYS
+        )
+        if reserved:
+            raise ConfigError(
+                f"Profile '{name}' codex_config cannot override security-sensitive "
+                f"settings when using ChatGPT login: {', '.join(reserved)}"
+            )
 
     return ModelProfile(
         name=name,
@@ -186,6 +246,7 @@ def load_profile(
         base_url=base_url,
         api_key_env=api_key_env,
         api_key=api_key,
+        auth_mode=auth_mode,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
         context_window=context_window,
@@ -216,6 +277,8 @@ class RuntimeConfig:
     wall_time_seconds: int
     codex_version: str
     programbench_version: str
+    openai_auth_path: Path = Path("/openai-auth/auth.json")
+    openai_auth_volume: str = "programbench-codex-openai-auth"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> RuntimeConfig:
@@ -236,6 +299,15 @@ class RuntimeConfig:
                     "PB_TASK_DOCKERFILE", project_root / "docker" / "task.Dockerfile"
                 )
             ).resolve(),
+            openai_auth_path=Path(
+                environment.get("PB_OPENAI_AUTH_PATH", "/openai-auth/auth.json")
+            ),
+            openai_auth_volume=(
+                environment.get(
+                    "PB_OPENAI_AUTH_VOLUME", "programbench-codex-openai-auth"
+                ).strip()
+                or "programbench-codex-openai-auth"
+            ),
             codex_asset_image=environment.get(
                 "PB_CODEX_ASSET_IMAGE", "programbench-codex-assets:0.147.0"
             ),

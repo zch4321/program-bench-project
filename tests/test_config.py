@@ -73,6 +73,50 @@ profiles:
     assert profile.reasoning_effort == "max"
 
 
+def test_load_profile_accepts_chatgpt_login_without_api_key(tmp_path: Path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+profiles:
+  openai-login:
+    auth: chatgpt
+    model: gpt-5.6-sol
+    reasoning_effort: max
+"""
+    )
+
+    profile = load_profile(config, "openai-login", {})
+
+    assert profile.auth_mode == "chatgpt"
+    assert profile.api_key == ""
+    assert profile.api_key_env == ""
+    assert profile.base_url == ""
+    assert profile.redacted()["auth"] == "chatgpt"
+
+
+def test_chatgpt_profile_rejects_api_and_sandbox_overrides(tmp_path: Path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+profiles:
+  with-api-field:
+    auth: chatgpt
+    model: gpt-5.6-sol
+    base_url: https://api.openai.com/v1
+  with-sandbox-override:
+    auth: chatgpt
+    model: gpt-5.6-sol
+    codex_config:
+      sandbox_mode: danger-full-access
+"""
+    )
+
+    with pytest.raises(ConfigError, match="must not set base_url"):
+        load_profile(config, "with-api-field", {})
+    with pytest.raises(ConfigError, match="security-sensitive"):
+        load_profile(config, "with-sandbox-override", {})
+
+
 def test_load_profile_rejects_chatty_invalid_url(tmp_path: Path) -> None:
     config = tmp_path / "models.yaml"
     config.write_text(
@@ -115,3 +159,16 @@ def test_runtime_config_accepts_programbench_image_namespace(tmp_path: Path) -> 
     )
 
     assert runtime.task_image_org == "registry.example.com/programbench"
+
+
+def test_runtime_config_accepts_openai_auth_volume(tmp_path: Path) -> None:
+    runtime = RuntimeConfig.from_env(
+        {
+            "PB_PROJECT_ROOT": str(tmp_path),
+            "PB_OPENAI_AUTH_PATH": "/credentials/auth.json",
+            "PB_OPENAI_AUTH_VOLUME": "pb-auth-test",
+        }
+    )
+
+    assert runtime.openai_auth_path == Path("/credentials/auth.json")
+    assert runtime.openai_auth_volume == "pb-auth-test"

@@ -16,6 +16,8 @@ services:
       PROGRAMBENCH_VERSION: ${PROGRAMBENCH_VERSION:-1.2.4}
       PB_CODEX_ASSET_IMAGE: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
       PB_PROXY_IMAGE: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
+      PB_OPENAI_AUTH_PATH: /openai-auth/auth.json
+      PB_OPENAI_AUTH_VOLUME: ${PB_OPENAI_AUTH_VOLUME:-programbench-codex-openai-auth}
       PROGRAMBENCH_DOCKER_ORG: ${PROGRAMBENCH_DOCKER_ORG:-programbench}
       PB_TASK_IMAGE_TAG: ${PB_TASK_IMAGE_TAG:-task_cleanroom_v6}
       PB_DOCKER_CPUS: ${PB_DOCKER_CPUS:-20}
@@ -34,6 +36,7 @@ services:
       - ./configs:/app/configs:ro
       - ./prompts:/app/prompts:ro
       - ./runs:/runs
+      - openai-auth:/openai-auth
 
   codex-assets:
     image: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
@@ -42,9 +45,18 @@ services:
       dockerfile: docker/codex.Dockerfile
       args:
         CODEX_VERSION: ${CODEX_VERSION:-0.147.0}
+    environment:
+      CODEX_HOME: /openai-auth
+      HOME: /tmp
+    volumes:
+      - openai-auth:/openai-auth
 
   proxy:
     image: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
     build:
       context: .
       dockerfile: docker/proxy.Dockerfile
+
+volumes:
+  openai-auth:
+    name: ${PB_OPENAI_AUTH_VOLUME:-programbench-codex-openai-auth}

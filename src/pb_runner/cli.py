@@ -16,6 +16,7 @@ from pb_runner.runner import (
     InferenceOptions,
     create_run_dir,
     evaluate_run,
+    require_chatgpt_auth,
     run_inference,
     select_instances,
 )
@@ -221,7 +222,12 @@ def _doctor(args: argparse.Namespace) -> int:
                 args.models or _default_models_path(runtime), args.profile
             )
             print(f"Model profile: ok ({profile.name} -> {profile.model})")
+            if profile.auth_mode == "chatgpt":
+                require_chatgpt_auth(runtime)
+                print("OpenAI login: ok (persistent Docker volume)")
         except ConfigError as exc:
+            failures.append(str(exc))
+        except ValueError as exc:
             failures.append(str(exc))
 
     for failure in failures:
@@ -240,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", help="Check Docker, images, files, and optional credentials"
     )
     doctor.add_argument(
-        "--profile", help="Also validate this model profile and its API key"
+        "--profile", help="Also validate this model profile and its credentials"
     )
     doctor.add_argument("--models", type=Path, help="Model profile YAML")
 

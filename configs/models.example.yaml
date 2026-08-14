@@ -1,4 +1,10 @@
 profiles:
+  openai-login:
+    auth: chatgpt
+    model: gpt-5.6-sol
+    reasoning_effort: high
+    reasoning_summary: none
+
   sol:
     model: gpt-5.6-sol
     base_url: https://api.openai.com/v1
@@ -23,4 +29,3 @@ profiles:
     base_url: ${DEEPSEEK_RESPONSES_BASE_URL}
     api_key_env: DEEPSEEK_API_KEY
     reasoning_summary: none
-
