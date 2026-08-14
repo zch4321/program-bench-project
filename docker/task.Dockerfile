@@ -7,8 +7,8 @@ FROM ${TASK_IMAGE}
 COPY --from=agent /opt/ /opt/
 
 # Codex uses bubblewrap for split read/write permission profiles on Linux.
-# DSH assets do not ship it, so normalize the permissions only when the
-# selected agent asset contains the Codex binary.
+# Other harness assets do not ship it, so normalize the permissions only when
+# the selected agent asset contains the Codex binary.
 USER root
 RUN if [ -f /opt/codex/vendor/codex-resources/bwrap ]; then \
         cp /opt/codex/vendor/codex-resources/bwrap /usr/local/bin/bwrap; \

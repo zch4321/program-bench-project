@@ -27,6 +27,9 @@ from pb_runner.docker_cli import DockerClient
 
 _PRINT_LOCK = threading.Lock()
 _CODEX_HOME = "/tmp/pb-codex-home"
+_KIMI_HOME = "/tmp/pb-kimi-home"
+_KIMI_USER_HOME = "/tmp/pb-kimi-user-home"
+_KIMI_MODEL_ALIAS = "programbench/model"
 
 
 def _print(message: str) -> None:
@@ -152,6 +155,7 @@ def _build_task_image(
     asset_images = {
         "codex": runtime.codex_asset_image,
         "dsh": runtime.dsh_asset_image,
+        "kimi": runtime.kimi_asset_image,
     }
     if harness not in asset_images:
         raise ValueError(f"Unsupported harness: {harness}")
@@ -294,6 +298,7 @@ def _start_task(
     harness_homes = {
         "codex": _CODEX_HOME,
         "dsh": "/tmp/pb-dsh-home",
+        "kimi": _KIMI_HOME,
     }
     if harness not in harness_homes:
         raise ValueError(f"Unsupported harness: {harness}")
@@ -361,6 +366,19 @@ def _start_task(
             harness_homes[harness],
         ]
     )
+    if harness == "kimi":
+        docker.run(
+            [
+                "exec",
+                "--user",
+                "agent",
+                task_name,
+                "mkdir",
+                "-p",
+                f"{_KIMI_HOME}/empty-skills",
+                _KIMI_USER_HOME,
+            ]
+        )
     if chatgpt_auth_volume:
         docker.run(
             ["exec", "--user", "root", task_name, "chown", "-R", "agent", _CODEX_HOME]
@@ -682,6 +700,164 @@ def _run_dsh(
             return None, True
 
 
+def _kimi_reasoning_effort(profile: ModelProfile) -> str:
+    effort = profile.reasoning_effort or "max"
+    effort_mapping = {
+        "minimal": "low",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "max",
+        "max": "max",
+    }
+    try:
+        return effort_mapping[effort]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported Kimi reasoning_effort: {effort}") from exc
+
+
+def _kimi_config(profile: ModelProfile, proxy_token: str) -> str:
+    effort = _kimi_reasoning_effort(profile)
+    context_window = profile.context_window or 262144
+    lines = [
+        f"default_model = {_toml_literal(_KIMI_MODEL_ALIAS)}",
+        'default_permission_mode = "auto"',
+        "default_plan_mode = false",
+        "merge_all_available_skills = false",
+        "builtin_product_skills = false",
+        "telemetry = false",
+        "",
+        '[providers."programbench"]',
+        'type = "kimi"',
+        'base_url = "http://model-proxy:8080/v1"',
+        f"api_key = {_toml_literal(proxy_token)}",
+        "",
+        f'[models."{_KIMI_MODEL_ALIAS}"]',
+        'provider = "programbench"',
+        f"model = {_toml_literal(profile.model)}",
+        f"max_context_size = {context_window}",
+        'capabilities = ["thinking", "always_thinking", "tool_use"]',
+        f"support_efforts = [{_toml_literal(effort)}]",
+        f"default_effort = {_toml_literal(effort)}",
+        "",
+        "[thinking]",
+        "enabled = true",
+        f"effort = {_toml_literal(effort)}",
+        'keep = "all"',
+        "",
+        "[background]",
+        "keep_alive_on_exit = false",
+        'print_background_mode = "drain"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _write_container_file(
+    docker: DockerClient, task_name: str, destination: str, content: str
+) -> None:
+    docker.run(
+        [
+            "exec",
+            "--interactive",
+            "--user",
+            "agent",
+            task_name,
+            "/bin/sh",
+            "-c",
+            'umask 077 && cat > "$1"',
+            "pb-write",
+            destination,
+        ],
+        input_text=content,
+    )
+
+
+def _prepare_kimi_config(
+    docker: DockerClient,
+    task_name: str,
+    profile: ModelProfile,
+    proxy_token: str,
+) -> None:
+    _write_container_file(
+        docker,
+        task_name,
+        f"{_KIMI_HOME}/config.toml",
+        _kimi_config(profile, proxy_token),
+    )
+    _write_container_file(
+        docker,
+        task_name,
+        f"{_KIMI_HOME}/tui.toml",
+        "[upgrade]\nauto_install = false\n",
+    )
+
+
+def kimi_exec_args(task_name: str, profile: ModelProfile, prompt: str) -> list[str]:
+    # `kimi -p` forces auto permission mode itself. Do not add --auto/--yolo:
+    # current Kimi Code rejects those flags when they are combined with -p.
+    return [
+        "exec",
+        "--user",
+        "agent",
+        "--workdir",
+        "/workspace",
+        "--env",
+        f"KIMI_CODE_HOME={_KIMI_HOME}",
+        "--env",
+        f"HOME={_KIMI_USER_HOME}",
+        "--env",
+        "PATH=/opt/kimi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "--env",
+        "KIMI_DISABLE_TELEMETRY=1",
+        "--env",
+        "KIMI_CODE_NO_AUTO_UPDATE=1",
+        "--env",
+        "NO_COLOR=1",
+        "--env",
+        "CI=1",
+        task_name,
+        "/opt/kimi/bin/node",
+        "/opt/kimi/node_modules/@moonshot-ai/kimi-code/dist/main.mjs",
+        "--model",
+        _KIMI_MODEL_ALIAS,
+        "--agent-file",
+        "/opt/kimi/programbench-agent.md",
+        "--skills-dir",
+        f"{_KIMI_HOME}/empty-skills",
+        "--prompt",
+        prompt,
+        "--output-format",
+        "stream-json",
+    ]
+
+
+def _run_kimi(
+    docker: DockerClient,
+    runtime: RuntimeConfig,
+    task_name: str,
+    profile: ModelProfile,
+    prompt: str,
+    instance_dir: Path,
+) -> tuple[int | None, bool]:
+    jsonl_path = instance_dir / f"{instance_dir.name}.kimi.jsonl"
+    stderr_path = instance_dir / f"{instance_dir.name}.kimi.stderr.log"
+    with jsonl_path.open("w") as stdout, stderr_path.open("w") as stderr:
+        process = docker.popen(
+            kimi_exec_args(task_name, profile, prompt),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        try:
+            process.communicate(timeout=runtime.wall_time_seconds)
+            return process.returncode, False
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            docker.run(["stop", "--time", "10", task_name], check=False, timeout=30)
+            docker.run(["start", task_name], timeout=30)
+            return None, True
+
+
 def _copy_optional(docker: DockerClient, source: str, destination: Path) -> None:
     docker.run(["cp", source, str(destination)], check=False, timeout=300)
 
@@ -850,6 +1026,97 @@ def _summarize_dsh(instance_dir: Path) -> dict[str, Any]:
     }
 
 
+def _assistant_content(event: dict[str, Any]) -> str:
+    content = event.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+def _summarize_kimi(instance_dir: Path) -> dict[str, Any]:
+    jsonl_path = instance_dir / f"{instance_dir.name}.kimi.jsonl"
+    stderr_path = instance_dir / f"{instance_dir.name}.kimi.stderr.log"
+    session_dir = instance_dir / "kimi-sessions"
+    usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+    }
+    final_message = ""
+    errors: list[Any] = []
+    if jsonl_path.exists():
+        for line in jsonl_path.read_text(errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("role") == "assistant":
+                final_message = _assistant_content(event) or final_message
+            event_type = str(event.get("type", ""))
+            if event.get("role") == "error" or "error" in event_type or event_type.endswith(
+                ".failed"
+            ):
+                errors.append(event)
+    if session_dir.exists():
+        for path in session_dir.rglob("wire.jsonl"):
+            for line in path.read_text(errors="replace").splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "usage.record":
+                    event_usage = event.get("usage", {})
+                    input_other = int(event_usage.get("inputOther", 0) or 0)
+                    cache_read = int(event_usage.get("inputCacheRead", 0) or 0)
+                    cache_creation = int(
+                        event_usage.get("inputCacheCreation", 0) or 0
+                    )
+                    usage["input_tokens"] += (
+                        input_other + cache_read + cache_creation
+                    )
+                    usage["cached_input_tokens"] += cache_read
+                    usage["output_tokens"] += int(event_usage.get("output", 0) or 0)
+                event_type = str(event.get("type", ""))
+                if event_type == "error" or event_type.endswith(".failed"):
+                    errors.append(event)
+    stderr = (
+        stderr_path.read_text(errors="replace").strip() if stderr_path.exists() else ""
+    )
+    session_files = (
+        [
+            str(path.relative_to(instance_dir))
+            for path in session_dir.rglob("*")
+            if path.is_file()
+        ]
+        if session_dir.exists()
+        else []
+    )
+    return {
+        "final_message": final_message.strip(),
+        "stderr": stderr,
+        "usage": usage,
+        "errors": errors,
+        "session_files": sorted(session_files),
+    }
+
+
+def _summarize_harness(instance_dir: Path, harness: str) -> dict[str, Any]:
+    if harness == "codex":
+        return _summarize_jsonl(instance_dir / f"{instance_dir.name}.codex.jsonl")
+    if harness == "dsh":
+        return _summarize_dsh(instance_dir)
+    if harness == "kimi":
+        return _summarize_kimi(instance_dir)
+    raise ValueError(f"Unsupported harness: {harness}")
+
+
 def run_instance(
     instance: dict,
     run_dir: Path,
@@ -963,14 +1230,30 @@ def run_instance(
                 (instance_dir / "final.txt").write_text(
                     dsh_stdout.read_text(errors="replace")
                 )
+        elif options.harness == "kimi":
+            _prepare_kimi_config(docker, task_name, profile, proxy_token)
+            returncode, timed_out = _run_kimi(
+                docker,
+                runtime,
+                task_name,
+                profile,
+                prompt,
+                instance_dir,
+            )
+            _copy_optional(
+                docker,
+                f"{task_name}:{_KIMI_HOME}/sessions",
+                instance_dir / "kimi-sessions",
+            )
+            _copy_optional(
+                docker,
+                f"{task_name}:{_KIMI_HOME}/session_index.jsonl",
+                instance_dir / "kimi-session-index.jsonl",
+            )
         else:
             raise ValueError(f"Unsupported harness: {options.harness}")
         _package_submission(docker, task_name, instance_dir / "submission.tar.gz")
-        summary = (
-            _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl")
-            if options.harness == "codex"
-            else _summarize_dsh(instance_dir)
-        )
+        summary = _summarize_harness(instance_dir, options.harness)
         if summary["final_message"] and not (instance_dir / "final.txt").exists():
             (instance_dir / "final.txt").write_text(summary["final_message"] + "\n")
         status = (
@@ -1001,17 +1284,14 @@ def run_instance(
             "harness": options.harness,
             "codex_version": runtime.codex_version,
             "dsh_version": runtime.dsh_version,
+            "kimi_version": runtime.kimi_version,
             "programbench_version": runtime.programbench_version,
             "resources": {
                 "cpus": runtime.docker_cpus,
                 "memory": runtime.docker_memory,
                 "wall_time_seconds": runtime.wall_time_seconds,
             },
-            options.harness: (
-                _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl")
-                if options.harness == "codex"
-                else _summarize_dsh(instance_dir)
-            ),
+            options.harness: _summarize_harness(instance_dir, options.harness),
         }
         _write_json(instance_dir / "metadata.json", metadata)
         if not options.keep_containers:
@@ -1116,7 +1396,7 @@ def _prepare_run_manifest(
                     ),
                 }
             )
-        else:
+        elif harness == "dsh":
             comparisons.update(
                 {
                     "DeepSeek Harness version": (
@@ -1129,6 +1409,21 @@ def _prepare_run_manifest(
                     ),
                 }
             )
+        elif harness == "kimi":
+            comparisons.update(
+                {
+                    "Kimi Code version": (
+                        existing_runtime.get("kimi_version"),
+                        runtime.kimi_version,
+                    ),
+                    "Kimi Code asset image": (
+                        existing_runtime.get("kimi_asset_image"),
+                        runtime.kimi_asset_image,
+                    ),
+                }
+            )
+        else:
+            raise ValueError(f"Unsupported harness: {harness}")
         if mismatches := [
             label for label, (old, new) in comparisons.items() if old != new
         ]:

@@ -14,9 +14,11 @@ services:
     environment:
       CODEX_VERSION: ${CODEX_VERSION:-0.147.0}
       DSH_VERSION: ${DSH_VERSION:-0.1.0-rc.6}
+      KIMI_CODE_VERSION: ${KIMI_CODE_VERSION:-0.36.0}
       PROGRAMBENCH_VERSION: ${PROGRAMBENCH_VERSION:-1.2.4}
       PB_CODEX_ASSET_IMAGE: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
       PB_DSH_ASSET_IMAGE: ${PB_DSH_ASSET_IMAGE:-programbench-dsh-assets:0.1.0-rc.6}
+      PB_KIMI_ASSET_IMAGE: ${PB_KIMI_ASSET_IMAGE:-programbench-kimi-assets:0.36.0}
       PB_PROXY_IMAGE: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
       PB_OPENAI_AUTH_PATH: /openai-auth/auth.json
       PB_OPENAI_AUTH_VOLUME: ${PB_OPENAI_AUTH_VOLUME:-programbench-codex-openai-auth}
@@ -28,8 +30,6 @@ services:
       PB_EVAL_LIVE: ${PB_EVAL_LIVE:-1}
       PB_WALL_TIME_SECONDS: ${PB_WALL_TIME_SECONDS:-21600}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      KIMI_RESPONSES_BASE_URL: ${KIMI_RESPONSES_BASE_URL:-}
-      KIMI_K3_MODEL: ${KIMI_K3_MODEL:-}
       KIMI_API_KEY: ${KIMI_API_KEY:-}
       DEEPSEEK_RESPONSES_BASE_URL: ${DEEPSEEK_RESPONSES_BASE_URL:-}
       DEEPSEEK_V4_FLASH_MODEL: ${DEEPSEEK_V4_FLASH_MODEL:-}
@@ -62,6 +62,14 @@ services:
       dockerfile: docker/dsh.Dockerfile
       args:
         DSH_VERSION: ${DSH_VERSION:-0.1.0-rc.6}
+
+  kimi-assets:
+    image: ${PB_KIMI_ASSET_IMAGE:-programbench-kimi-assets:0.36.0}
+    build:
+      context: .
+      dockerfile: docker/kimi.Dockerfile
+      args:
+        KIMI_CODE_VERSION: ${KIMI_CODE_VERSION:-0.36.0}
 
   proxy:
     image: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}

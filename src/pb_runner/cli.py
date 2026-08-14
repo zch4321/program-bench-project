@@ -70,7 +70,7 @@ def _add_inference(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", default="sol", help="Model profile name")
     parser.add_argument(
         "--harness",
-        choices=("codex", "dsh"),
+        choices=("codex", "dsh", "kimi"),
         default="codex",
         help="Agent harness used for inference (default: codex)",
     )
@@ -240,7 +240,8 @@ def _doctor(args: argparse.Namespace) -> int:
         for label, image in (
             ("Codex assets", runtime.codex_asset_image),
             ("DeepSeek Harness assets", runtime.dsh_asset_image),
-            ("Responses proxy", runtime.proxy_image),
+            ("Kimi Code assets", runtime.kimi_asset_image),
+            ("Model proxy", runtime.proxy_image),
         ):
             if docker.image_exists(image):
                 print(f"{label}: ok ({image})")

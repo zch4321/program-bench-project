@@ -312,6 +312,8 @@ class RuntimeConfig:
     openai_auth_volume: str = "programbench-codex-openai-auth"
     dsh_asset_image: str = "programbench-dsh-assets:0.1.0-rc.6"
     dsh_version: str = "0.1.0-rc.6"
+    kimi_asset_image: str = "programbench-kimi-assets:0.36.0"
+    kimi_version: str = "0.36.0"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> RuntimeConfig:
@@ -363,4 +365,8 @@ class RuntimeConfig:
                 "PB_DSH_ASSET_IMAGE", "programbench-dsh-assets:0.1.0-rc.6"
             ),
             dsh_version=environment.get("DSH_VERSION", "0.1.0-rc.6"),
+            kimi_asset_image=environment.get(
+                "PB_KIMI_ASSET_IMAGE", "programbench-kimi-assets:0.36.0"
+            ),
+            kimi_version=environment.get("KIMI_CODE_VERSION", "0.36.0"),
         )

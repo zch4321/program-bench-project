@@ -30,10 +30,13 @@ def test_eval_live_defaults_from_environment_and_can_be_overridden(monkeypatch) 
     ).eval_live
 
 
-def test_inference_harness_defaults_to_codex_and_accepts_dsh() -> None:
+def test_inference_harness_defaults_to_codex_and_accepts_other_harnesses() -> None:
     assert build_parser().parse_args(
         ["infer", "--instance", "owner__repo.abc1234"]
     ).harness == "codex"
     assert build_parser().parse_args(
         ["infer", "--harness", "dsh", "--instance", "owner__repo.abc1234"]
     ).harness == "dsh"
+    assert build_parser().parse_args(
+        ["infer", "--harness", "kimi", "--instance", "owner__repo.abc1234"]
+    ).harness == "kimi"

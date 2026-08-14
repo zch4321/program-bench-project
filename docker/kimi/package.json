@@ -1,0 +1,7 @@
+{
+  "name": "programbench-kimi-assets",
+  "private": true,
+  "dependencies": {
+    "@moonshot-ai/kimi-code": "0.36.0"
+  }
+}

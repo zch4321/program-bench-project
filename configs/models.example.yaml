@@ -19,10 +19,12 @@ profiles:
     reasoning_summary: none
 
   kimi-k3:
-    model: ${KIMI_K3_MODEL}
-    base_url: ${KIMI_RESPONSES_BASE_URL}
+    model: k3
+    base_url: https://api.kimi.com/coding/v1
     api_key_env: KIMI_API_KEY
+    reasoning_effort: max
     reasoning_summary: none
+    context_window: 1048576
 
   deepseek-v4-flash:
     model: ${DEEPSEEK_V4_FLASH_MODEL}

@@ -1,20 +1,21 @@
 # ProgramBench Agent Harness 测试工具
 
-本仓库使用 Codex CLI 或 DeepSeek 官方 Harness 构建可复现的 ProgramBench 推理测试框架。它会把每个任务的工作目录打包成 `submission.tar.gz`，并可调用 ProgramBench 官方评测器完成评分。
+本仓库使用 Codex CLI、DeepSeek 官方 Harness 或 Kimi Code CLI 构建可复现的 ProgramBench 推理测试框架。它会把每个任务的工作目录打包成 `submission.tar.gz`，并可调用 ProgramBench 官方评测器完成评分。
 
 支持以下推理链路：
 
 ```text
 Codex + API Key：Responses API → 受限代理 → 内部网络中的 cleanroom
 DSH   + API Key：Chat Completions → 受限代理 → 内部网络中的 cleanroom
+Kimi  + API Key：Chat Completions → 受限代理 → 内部网络中的 cleanroom
 
 Codex + ChatGPT 登录：原生 OpenAI 通道 → cleanroom 中的 Codex 父进程
                                              └─ 沙箱化命令：无公网、禁止读取登录目录
 ```
 
-推理端通过 `--harness codex|dsh` 选择，默认仍为 `codex`。`dsh` 使用固定版本的 DeepSeek Harness `0.1.0-rc.6` 及其官方一次性无头入口 `dsh --profile headless`；它不会启动 Web UI 或监听端口。上游目前仍标记为 developer preview，因此升级版本时应重新执行集成 smoke 和基准对照。
+推理端通过 `--harness codex|dsh|kimi` 选择，默认仍为 `codex`。`dsh` 使用固定版本的 DeepSeek Harness `0.1.0-rc.6` 及其官方一次性无头入口 `dsh --profile headless`。`kimi` 使用固定版本的 Kimi Code `0.36.0` 和官方一次性无头入口 `kimi -p --output-format stream-json`。两者都不会启动 Web UI 或监听端口；升级 harness 版本时应重新执行集成 smoke 和基准对照。
 
-两个 harness 都可以正常使用本地 shell 和文件编辑工具。对于每个测试实例，本工具都会保留 harness 的原始轨迹、标准输出/错误输出、最终回复、Token 用量、运行元数据及提交压缩包；API Key 模式还会保留代理日志。ChatGPT 登录只支持 Codex harness。
+三个 harness 都可以正常使用本地 shell 和文件编辑工具。Kimi 还会直接提供 `Read`、`Write`、`Edit`、`Grep`、`Glob` 等原生工具。对于每个测试实例，本工具都会保留 harness 的原始轨迹、标准输出/错误输出、最终回复、Token 用量、运行元数据及提交压缩包；API Key 模式还会保留代理日志。ChatGPT 登录只支持 Codex harness。
 
 ## 环境要求
 
@@ -124,6 +125,20 @@ cp configs/models.example.yaml configs/models.yaml
 
 两次运行应保持 profile、任务选择、提示词、资源和评测参数一致。Harness 自己的系统提示和工具集正是需要测量的变量；DSH 的会话标题模型调用已禁用，避免为无头评测额外消耗一次请求。
 
+Kimi K3 不需要 Responses 适配器，直接使用 Kimi Code harness 和官方 coding API：
+
+```bash
+./pb doctor --profile kimi-k3
+
+./pb run \
+  --harness kimi \
+  --profile kimi-k3 \
+  --instance sharkdp__hyperfine.327d5f4 \
+  --run-name kimi-k3-hyperfine
+```
+
+Kimi 的 `reasoning_effort: max` 会原样传给 K3。`minimal/low` 会映射为 `low`，`medium/high` 映射为 `high`，`xhigh/max` 映射为 `max`。
+
 ### 自定义任务镜像仓库
 
 如果 Docker Hub 连接不稳定，可以先在云厂商容器镜像服务中创建远程代理仓库，或把任务镜像同步到自己的仓库，然后在 `.env` 中指定相应命名空间：
@@ -229,7 +244,19 @@ profiles:
 
 如果你的 `configs/models.yaml` 是从旧版本保留下来的，请把所需的登录 profile 手动加入该文件；不要为了加入它而覆盖已经填写好的 Kimi 或 DeepSeek 配置。
 
-其余配置默认使用 `auth: api_key`。Codex 自定义模型提供方要求 OpenAI Responses 协议；DeepSeek Harness 使用 Chat Completions 协议。`base_url` 配置 Responses 端点；如果同一个地址也提供 `/chat/completions`，DSH 会直接复用它，否则通过可选的 `chat_base_url` 指定 Chat Completions 地址。两种协议都经过任务专属的受限代理，模型凭证不会进入任务容器。仅兼容 Chat Completions 的 URL 不能用于 Codex harness。
+旧版 Kimi profile 指向 Responses 适配器，切换到 Kimi Code harness 前请把本机未纳入 Git 的 `configs/models.yaml` 中对应部分改为：
+
+```yaml
+  kimi-k3:
+    model: k3
+    base_url: https://api.kimi.com/coding/v1
+    api_key_env: KIMI_API_KEY
+    reasoning_effort: max
+    reasoning_summary: none
+    context_window: 1048576
+```
+
+其余配置默认使用 `auth: api_key`。Codex 自定义模型提供方要求 OpenAI Responses 协议；DeepSeek Harness 和 Kimi Code 使用 Chat Completions 协议。`base_url` 是默认上游地址：Codex 要求它提供 Responses；DSH/Kimi 会优先使用可选的 `chat_base_url`，未填写时直接复用 `base_url`。两种协议都经过任务专属的受限代理，模型凭证不会进入任务容器。仅兼容 Chat Completions 的 URL 不能用于 Codex harness，但可以直接用于 DSH 或 Kimi harness。
 
 配置示例：
 
@@ -238,13 +265,13 @@ profiles:
   my-model:
     model: provider-model-id
     base_url: https://responses-adapter.example/v1
-    chat_base_url: https://chat-api.example/v1  # 仅 DSH 需要，可省略
+    chat_base_url: https://chat-api.example/v1  # DSH/Kimi 可用，可省略
     api_key_env: MY_MODEL_API_KEY
     reasoning_effort: high
     reasoning_summary: none
 ```
 
-`reasoning_effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。具体等级是否生效取决于所选模型及协议适配器是否支持；当前 DSH thinking 模式只接受 `high` 或 `max`，未填写时使用 `high`。
+`reasoning_effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。具体等级是否生效取决于所选模型及协议适配器是否支持；当前 DSH thinking 模式只接受 `high` 或 `max`，未填写时使用 `high`。Kimi Code 会转换为 `low`、`high` 或 `max`，未填写时使用 `max`。
 
 把 `MY_MODEL_API_KEY` 添加到 `.env`。运行器会读取该文件，但不会把它复制到任务镜像或输出目录中。
 
@@ -254,7 +281,7 @@ profiles:
 - `supports_reasoning_summaries`
 - `service_tier`
 - `auth_header` 和 `auth_scheme`
-- `chat_base_url`：DSH 使用的 Chat Completions 地址；默认复用 `base_url`
+- `chat_base_url`：DSH/Kimi 使用的 Chat Completions 地址；默认复用 `base_url`
 - `headers` 和 `headers_from_env`
 - `query_params`
 - `codex_config`：额外的 Codex TOML 配置项
@@ -275,6 +302,10 @@ runs/<run-name>/
     ├── <instance-id>.dsh.stdout.log      # 使用 DSH 时
     ├── <instance-id>.dsh.stderr.log      # 使用 DSH 时
     ├── dsh-sessions/                     # 使用 DSH 时，原始 JSONL 轨迹
+    ├── <instance-id>.kimi.jsonl          # 使用 Kimi 时，stream-json 轨迹
+    ├── <instance-id>.kimi.stderr.log     # 使用 Kimi 时，思考与诊断输出
+    ├── kimi-sessions/                    # 使用 Kimi 时，主/子代理 wire.jsonl
+    ├── kimi-session-index.jsonl          # 使用 Kimi 时，会话索引
     ├── final.txt
     ├── metadata.json
     ├── proxy.log                       # 仅 API Key 模式
@@ -307,13 +338,14 @@ python3 scripts/codex_jsonl_to_markdown.py \
 
 ## 可复现性与隔离措施
 
-- 默认固定使用 ProgramBench `1.2.4`、Codex CLI `0.147.0` 和 DeepSeek Harness `0.1.0-rc.6`。
+- 默认固定使用 ProgramBench `1.2.4`、Codex CLI `0.147.0`、DeepSeek Harness `0.1.0-rc.6` 和 Kimi Code `0.36.0`。
 - 推理使用官方 `task_cleanroom_v6` 镜像，并以移除了 `SYS_PTRACE` 权限的无特权 `agent` 用户运行。
-- API Key 模式下，每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：Codex 运行时仅接受 Responses 路径，DSH 运行时仅接受 Chat Completions 路径，并且只会把请求转发到一个固定的上游 URL。
+- API Key 模式下，每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：Codex 运行时仅接受 Responses 路径，DSH/Kimi 运行时仅接受 Chat Completions 路径，并且只会把请求转发到一个固定的上游 URL。
 - ChatGPT 登录模式下，登录目录通过独立 Docker volume 挂载，以便 Codex 正常刷新令牌。Codex 权限 profile 让 workspace 保持可写，但拒绝模型命令读取整个登录目录并禁止这些命令联网；项目被标记为不受信任，以跳过项目级 `.codex` 配置和 hook；同时不再使用跳过沙箱的危险参数。
 - Codex 的 Linux 权限 profile 依赖 bubblewrap。为让内层 bubblewrap 在 Docker 中工作，ChatGPT 任务容器使用固定版本的 setuid bubblewrap、显式加入 `SYS_ADMIN`、`SYS_CHROOT`、`SETUID`、`SETGID`，并放开外层 seccomp/AppArmor。任务接入公网桥接网络之前，运行器会真实执行两项内层沙箱探针：确认 `auth.json` 不可读，并确认 workspace 写入能够落盘。任一探针失败就终止该实例，不会发起模型请求。API Key 模式不需要这些额外权限。
 - Codex 网页搜索和子代理功能均被禁用；用户配置及规则不会加载；会话为临时会话；完整 JSONL 运行轨迹会被保存。
 - DSH 使用官方 headless profile 和原生工具模式，关闭网页搜索、遥测和标题模型调用；会话以可直接读取的 JSONL 保存，元数据汇总主代理和子代理的 token 用量。
+- Kimi 使用官方 print mode 和 `stream-json`，配置目录、用户 HOME 与技能目录均为每任务隔离；禁用遥测、自动升级、网页工具和 MCP 工具。`rg` 已固定在资产镜像中，不会尝试从无公网的任务容器下载；Token 汇总覆盖主代理和子代理的 `wire.jsonl`。
 - `submission.tar.gz` 由任务容器内的 `agent` 用户创建，并排除参考程序 `./executable`、`.git` 和 Codex 状态文件。
 
 API Key 模式仅在调试时使用 `--keep-containers`。该选项会保留代理容器，而代理容器的环境变量中包含所选上游服务的凭证；调试结束后请及时删除它。ChatGPT 登录模式会直接拒绝该选项。
@@ -324,6 +356,9 @@ API Key 模式仅在调试时使用 `--keep-containers`。该选项会保留代�
 - [DeepSeek Harness CLI 与无头模式](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md)
 - [DeepSeek Harness 命令行参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/reference/README.md)
 - [DeepSeek 官方 LLM adapter](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-deepseek/README.md)
+- [Kimi Code CLI 无头模式](https://moonshotai.github.io/kimi-code/en/reference/kimi-command.html)
+- [Kimi Code 配置文件](https://moonshotai.github.io/kimi-code/en/configuration/config-files.html)
+- [Kimi Code 会话与轨迹](https://moonshotai.github.io/kimi-code/en/guides/sessions.html)
 - [Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode)
 - [Codex 身份验证](https://learn.chatgpt.com/docs/auth)
 - [Codex 无界面环境登录](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)

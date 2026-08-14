@@ -193,3 +193,16 @@ def test_runtime_config_accepts_openai_auth_volume(tmp_path: Path) -> None:
 
     assert runtime.openai_auth_path == Path("/credentials/auth.json")
     assert runtime.openai_auth_volume == "pb-auth-test"
+
+
+def test_runtime_config_accepts_kimi_asset_pin(tmp_path: Path) -> None:
+    runtime = RuntimeConfig.from_env(
+        {
+            "PB_PROJECT_ROOT": str(tmp_path),
+            "PB_KIMI_ASSET_IMAGE": "kimi-assets:test",
+            "KIMI_CODE_VERSION": "1.2.3",
+        }
+    )
+
+    assert runtime.kimi_asset_image == "kimi-assets:test"
+    assert runtime.kimi_version == "1.2.3"

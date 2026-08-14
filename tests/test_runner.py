@@ -6,15 +6,19 @@ import pytest
 from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.runner import (
     InferenceOptions,
+    _kimi_config,
+    _prepare_kimi_config,
     _prepare_run_manifest,
     _proxy_env_file,
     _start_task,
     _summarize_dsh,
+    _summarize_kimi,
     chatgpt_auth_lock,
     codex_exec_args,
     dsh_exec_args,
     evaluate_run,
     instance_image,
+    kimi_exec_args,
     require_chatgpt_auth,
     run_inference,
     select_instances,
@@ -113,6 +117,57 @@ def test_dsh_command_is_headless_and_does_not_receive_upstream_key() -> None:
     assert args[-1] == "solve the task"
 
 
+def test_kimi_command_is_headless_and_does_not_receive_any_key() -> None:
+    args = kimi_exec_args("task", _profile(), "solve the task")
+    rendered = " ".join(args)
+
+    assert "/opt/kimi/node_modules/@moonshot-ai/kimi-code/dist/main.mjs" in args
+    assert "--prompt" in args
+    assert "--output-format" in args
+    assert "stream-json" in args
+    assert "--agent-file" in args
+    assert "--skills-dir" in args
+    assert "--auto" not in args
+    assert "--yolo" not in args
+    assert "KIMI_DISABLE_TELEMETRY=1" in args
+    assert "KIMI_CODE_NO_AUTO_UPDATE=1" in args
+    assert "upstream-secret" not in rendered
+    assert "proxy-token" not in rendered
+    assert args[args.index("--prompt") + 1] == "solve the task"
+
+
+def test_kimi_config_routes_only_the_ephemeral_key_through_proxy() -> None:
+    config = _kimi_config(replace(_profile(), reasoning_effort="max"), "proxy-token")
+
+    assert 'base_url = "http://model-proxy:8080/v1"' in config
+    assert 'api_key = "proxy-token"' in config
+    assert 'model = "model-1"' in config
+    assert 'effort = "max"' in config
+    assert "max_context_size = 262144" in config
+    assert "upstream-secret" not in config
+
+
+def test_kimi_config_is_written_over_stdin_without_keys_in_docker_args() -> None:
+    class RecordingDocker:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def run(self, args: list[str], **kwargs: object) -> None:
+            self.calls.append((args, kwargs))
+
+    docker = RecordingDocker()
+
+    _prepare_kimi_config(docker, "task", _profile(), "proxy-token")
+
+    assert len(docker.calls) == 2
+    rendered_args = " ".join(item for args, _ in docker.calls for item in args)
+    assert "proxy-token" not in rendered_args
+    assert "upstream-secret" not in rendered_args
+    config_input = str(docker.calls[0][1]["input_text"])
+    assert 'api_key = "proxy-token"' in config_input
+    assert "upstream-secret" not in config_input
+
+
 def test_chat_proxy_uses_profile_chat_base_url() -> None:
     profile = replace(_profile(), chat_base_url="https://chat.example/v1")
     env_file = _proxy_env_file(profile, "proxy-token", "chat_completions")
@@ -150,6 +205,52 @@ def test_dsh_summary_aggregates_session_usage(tmp_path: Path) -> None:
         "output_tokens": 6,
         "reasoning_output_tokens": 3,
     }
+
+
+def test_kimi_summary_uses_last_message_and_aggregates_all_agents(
+    tmp_path: Path,
+) -> None:
+    instance_dir = tmp_path / "instance"
+    main_dir = instance_dir / "kimi-sessions" / "workspace" / "session" / "agents" / "main"
+    child_dir = (
+        instance_dir
+        / "kimi-sessions"
+        / "workspace"
+        / "session"
+        / "agents"
+        / "agent-1"
+    )
+    main_dir.mkdir(parents=True)
+    child_dir.mkdir(parents=True)
+    (instance_dir / "instance.kimi.jsonl").write_text(
+        '{"role":"meta","type":"system.version","version":"0.36.0"}\n'
+        '{"role":"assistant","tool_calls":[{"type":"function"}]}\n'
+        '{"role":"tool","tool_call_id":"1","content":"ok"}\n'
+        '{"role":"assistant","content":"done"}\n'
+    )
+    (instance_dir / "instance.kimi.stderr.log").write_text("thinking log\n")
+    (main_dir / "wire.jsonl").write_text(
+        '{"type":"usage.record","model":"k3","usage":'
+        '{"inputOther":10,"output":6,"inputCacheRead":4,'
+        '"inputCacheCreation":2}}\n'
+    )
+    (child_dir / "wire.jsonl").write_text(
+        '{"type":"usage.record","model":"k3","usage":'
+        '{"inputOther":3,"output":2,"inputCacheRead":1,'
+        '"inputCacheCreation":0}}\n'
+    )
+
+    summary = _summarize_kimi(instance_dir)
+
+    assert summary["final_message"] == "done"
+    assert summary["stderr"] == "thinking log"
+    assert summary["usage"] == {
+        "input_tokens": 20,
+        "cached_input_tokens": 5,
+        "output_tokens": 8,
+        "reasoning_output_tokens": 0,
+    }
+    assert len(summary["session_files"]) == 2
 
 
 def test_start_task_creates_codex_home_before_codex_runs() -> None:
@@ -301,6 +402,51 @@ def test_start_task_creates_dsh_home_for_dsh_runs() -> None:
         "mkdir",
         "-p",
         "/tmp/pb-dsh-home",
+    ] in docker.calls
+
+
+def test_start_task_creates_isolated_kimi_directories() -> None:
+    class RecordingDocker:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, args: list[str], **kwargs: object) -> None:
+            self.calls.append(args)
+
+    docker = RecordingDocker()
+    runtime = type(
+        "Runtime",
+        (),
+        {"docker_cpus": 1, "docker_memory": "1g"},
+    )()
+
+    _start_task(
+        docker,
+        runtime,
+        "task:latest",
+        "task-name",
+        "network-name",
+        "kimi",
+    )
+
+    assert [
+        "exec",
+        "--user",
+        "agent",
+        "task-name",
+        "mkdir",
+        "-p",
+        "/tmp/pb-kimi-home",
+    ] in docker.calls
+    assert [
+        "exec",
+        "--user",
+        "agent",
+        "task-name",
+        "mkdir",
+        "-p",
+        "/tmp/pb-kimi-home/empty-skills",
+        "/tmp/pb-kimi-user-home",
     ] in docker.calls
 
 
