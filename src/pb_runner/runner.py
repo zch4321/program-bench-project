@@ -115,6 +115,7 @@ class InferenceOptions:
     workers: int = 1
     redo: bool = False
     keep_containers: bool = False
+    harness: str = "codex"
 
 
 @dataclass
@@ -142,20 +143,26 @@ def _build_task_image(
     docker: DockerClient,
     runtime: RuntimeConfig,
     instance_id: str,
+    harness: str,
 ) -> tuple[str, str]:
     source_image = instance_image(
         instance_id, runtime.task_image_tag, runtime.task_image_org
     )
     docker.run(["pull", "--platform", "linux/amd64", source_image], timeout=1800)
-    if not docker.image_exists(runtime.codex_asset_image):
+    asset_images = {
+        "codex": runtime.codex_asset_image,
+        "dsh": runtime.dsh_asset_image,
+    }
+    if harness not in asset_images:
+        raise ValueError(f"Unsupported harness: {harness}")
+    asset_image = asset_images[harness]
+    if not docker.image_exists(asset_image):
         raise RuntimeError(
-            f"Codex asset image '{runtime.codex_asset_image}' is missing. Run ./pb setup first."
+            f"{harness} asset image '{asset_image}' is missing. Run ./pb setup first."
         )
-    identity = (
-        f"{docker.image_id(source_image)}:{docker.image_id(runtime.codex_asset_image)}"
-    )
+    identity = f"{docker.image_id(source_image)}:{docker.image_id(asset_image)}"
     task_image = (
-        f"programbench-codex-task:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
+        f"programbench-{harness}-task:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
     )
     if not docker.image_exists(task_image):
         docker.run(
@@ -166,7 +173,7 @@ def _build_task_image(
                 "--build-arg",
                 f"TASK_IMAGE={source_image}",
                 "--build-arg",
-                f"CODEX_ASSET_IMAGE={runtime.codex_asset_image}",
+                f"AGENT_ASSET_IMAGE={asset_image}",
                 "--label",
                 f"programbench.instance={instance_id}",
                 "--file",
@@ -180,10 +187,18 @@ def _build_task_image(
     return source_image, task_image
 
 
-def _proxy_env_file(profile: ModelProfile, proxy_token: str) -> Path:
+def _proxy_env_file(
+    profile: ModelProfile, proxy_token: str, api_mode: str = "responses"
+) -> Path:
+    upstream_base_url = (
+        (profile.chat_base_url or profile.base_url)
+        if api_mode == "chat_completions"
+        else profile.base_url
+    )
     values = {
         "PB_PROXY_TOKEN": proxy_token,
-        "UPSTREAM_BASE_URL": profile.base_url,
+        "PB_PROXY_API_MODE": api_mode,
+        "UPSTREAM_BASE_URL": upstream_base_url,
         "UPSTREAM_API_KEY": profile.api_key,
         "UPSTREAM_AUTH_HEADER": profile.auth_header,
         "UPSTREAM_AUTH_SCHEME": profile.auth_scheme,
@@ -208,12 +223,13 @@ def _start_proxy(
     proxy_name: str,
     network_name: str,
     proxy_token: str,
+    api_mode: str = "responses",
 ) -> None:
     if not docker.image_exists(runtime.proxy_image):
         raise RuntimeError(
             f"Proxy image '{runtime.proxy_image}' is missing. Run ./pb setup first."
         )
-    env_file = _proxy_env_file(profile, proxy_token)
+    env_file = _proxy_env_file(profile, proxy_token, api_mode)
     try:
         docker.run(
             [
@@ -263,7 +279,7 @@ def _start_proxy(
         if result.returncode == 0:
             return
         time.sleep(0.5)
-    raise RuntimeError(f"Responses proxy {proxy_name} did not become healthy")
+    raise RuntimeError(f"Model proxy {proxy_name} did not become healthy")
 
 
 def _start_task(
@@ -272,8 +288,17 @@ def _start_task(
     task_image: str,
     task_name: str,
     network_name: str,
+    harness: str = "codex",
     chatgpt_auth_volume: str | None = None,
 ) -> None:
+    harness_homes = {
+        "codex": _CODEX_HOME,
+        "dsh": "/tmp/pb-dsh-home",
+    }
+    if harness not in harness_homes:
+        raise ValueError(f"Unsupported harness: {harness}")
+    if chatgpt_auth_volume and harness != "codex":
+        raise ValueError("ChatGPT login is only supported by the Codex harness")
     run_args = [
         "run",
         "--detach",
@@ -333,7 +358,7 @@ def _start_task(
             task_name,
             "mkdir",
             "-p",
-            _CODEX_HOME,
+            harness_homes[harness],
         ]
     )
     if chatgpt_auth_volume:
@@ -376,7 +401,7 @@ def _start_task(
             "git",
             "config",
             "user.name",
-            "ProgramBench Codex",
+            "ProgramBench Agent",
         ],
         check=False,
     )
@@ -389,7 +414,7 @@ def _start_task(
             "git",
             "config",
             "user.email",
-            "programbench-codex@invalid.local",
+            "programbench-agent@invalid.local",
         ],
         check=False,
     )
@@ -583,6 +608,80 @@ def _run_codex(
             return None, True
 
 
+def dsh_exec_args(
+    task_name: str,
+    profile: ModelProfile,
+    proxy_token: str,
+    prompt: str,
+) -> list[str]:
+    reasoning_effort = profile.reasoning_effort or "high"
+    if reasoning_effort not in {"high", "max"}:
+        raise ValueError(
+            "DeepSeek Harness supports reasoning_effort high or max for thinking mode"
+        )
+    return [
+        "exec",
+        "--user",
+        "agent",
+        "--workdir",
+        "/workspace",
+        "--env",
+        f"DEEPSEEK_API_KEY={proxy_token}",
+        "--env",
+        "DEEPSEEK_BASE_URL=http://model-proxy:8080/v1",
+        "--env",
+        f"PB_DSH_MODEL={profile.model}",
+        "--env",
+        f"PB_DSH_REASONING_EFFORT={reasoning_effort}",
+        "--env",
+        "DSH_HOME=/tmp/pb-dsh-home",
+        "--env",
+        "DSH_PERMISSION_MODE=danger-full-access",
+        "--env",
+        "DSH_TELEMETRY_DISABLED=1",
+        "--env",
+        "DSH_TOOLS_MODE=native",
+        "--env",
+        "NO_COLOR=1",
+        task_name,
+        "/opt/dsh/bin/node",
+        "/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js",
+        "--profile",
+        "headless",
+        "--patch",
+        "/opt/dsh/programbench.cordis.patch.yml",
+        prompt,
+    ]
+
+
+def _run_dsh(
+    docker: DockerClient,
+    runtime: RuntimeConfig,
+    task_name: str,
+    profile: ModelProfile,
+    proxy_token: str,
+    prompt: str,
+    instance_dir: Path,
+) -> tuple[int | None, bool]:
+    stdout_path = instance_dir / f"{instance_dir.name}.dsh.stdout.log"
+    stderr_path = instance_dir / f"{instance_dir.name}.dsh.stderr.log"
+    with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr:
+        process = docker.popen(
+            dsh_exec_args(task_name, profile, proxy_token, prompt),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        try:
+            process.communicate(timeout=runtime.wall_time_seconds)
+            return process.returncode, False
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            docker.run(["stop", "--time", "10", task_name], check=False, timeout=30)
+            docker.run(["start", task_name], timeout=30)
+            return None, True
+
+
 def _copy_optional(docker: DockerClient, source: str, destination: Path) -> None:
     docker.run(["cp", source, str(destination)], check=False, timeout=300)
 
@@ -697,6 +796,60 @@ def chatgpt_auth_lock(runtime: RuntimeConfig) -> Iterator[None]:
         ) from exc
 
 
+def _summarize_dsh(instance_dir: Path) -> dict[str, Any]:
+    stdout_path = instance_dir / f"{instance_dir.name}.dsh.stdout.log"
+    stderr_path = instance_dir / f"{instance_dir.name}.dsh.stderr.log"
+    session_dir = instance_dir / "dsh-sessions"
+    usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+    }
+    errors: list[Any] = []
+    if session_dir.exists():
+        for path in session_dir.rglob("*.jsonl"):
+            for line in path.read_text(errors="replace").splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "assistant/message":
+                    event_usage = event.get("data", {}).get("usage", {})
+                    usage["input_tokens"] += int(event_usage.get("inputTokens", 0) or 0)
+                    usage["cached_input_tokens"] += int(
+                        event_usage.get("cacheReadTokens", 0) or 0
+                    )
+                    usage["output_tokens"] += int(event_usage.get("outputTokens", 0) or 0)
+                    usage["reasoning_output_tokens"] += int(
+                        event_usage.get("reasoningTokens", 0) or 0
+                    )
+                if event.get("type") == "error":
+                    errors.append(event)
+    final_message = (
+        stdout_path.read_text(errors="replace").strip() if stdout_path.exists() else ""
+    )
+    stderr = (
+        stderr_path.read_text(errors="replace").strip() if stderr_path.exists() else ""
+    )
+    session_files = (
+        [
+            str(path.relative_to(instance_dir))
+            for path in session_dir.rglob("*")
+            if path.is_file()
+        ]
+        if session_dir.exists()
+        else []
+    )
+    return {
+        "final_message": final_message,
+        "stderr": stderr,
+        "usage": usage,
+        "errors": errors,
+        "session_files": sorted(session_files),
+    }
+
+
 def run_instance(
     instance: dict,
     run_dir: Path,
@@ -726,22 +879,40 @@ def run_instance(
 
     _print(f"[{instance_id}] preparing cleanroom")
     try:
-        source_image, task_image = _build_task_image(docker, runtime, instance_id)
+        source_image, task_image = _build_task_image(
+            docker, runtime, instance_id, options.harness
+        )
         docker.run(
             [
                 "network",
                 "create",
                 "--internal",
                 "--label",
-                "programbench.codex=true",
+                "programbench.agent=true",
                 network_name,
             ]
         )
         if profile.auth_mode == "api_key":
-            _start_proxy(
-                docker, runtime, profile, proxy_name, network_name, proxy_token
+            api_mode = (
+                "responses" if options.harness == "codex" else "chat_completions"
             )
-            _start_task(docker, runtime, task_image, task_name, network_name)
+            _start_proxy(
+                docker,
+                runtime,
+                profile,
+                proxy_name,
+                network_name,
+                proxy_token,
+                api_mode,
+            )
+            _start_task(
+                docker,
+                runtime,
+                task_image,
+                task_name,
+                network_name,
+                options.harness,
+            )
         else:
             _start_task(
                 docker,
@@ -749,31 +920,63 @@ def run_instance(
                 task_image,
                 task_name,
                 network_name,
+                options.harness,
                 chatgpt_auth_volume=runtime.openai_auth_volume,
             )
         _print(
-            f"[{instance_id}] Codex running ({runtime.wall_time_seconds // 60} minute limit)"
+            f"[{instance_id}] {options.harness} running "
+            f"({runtime.wall_time_seconds // 60} minute limit)"
         )
-        returncode, timed_out = _run_codex(
-            docker,
-            runtime,
-            task_name,
-            profile,
-            proxy_token,
-            runtime.prompt_path.read_text(),
-            instance_dir,
-        )
-        _copy_optional(
-            docker, f"{task_name}:/tmp/pb-final-message.txt", instance_dir / "final.txt"
-        )
+        prompt = runtime.prompt_path.read_text()
+        if options.harness == "codex":
+            returncode, timed_out = _run_codex(
+                docker,
+                runtime,
+                task_name,
+                profile,
+                proxy_token,
+                prompt,
+                instance_dir,
+            )
+            _copy_optional(
+                docker,
+                f"{task_name}:/tmp/pb-final-message.txt",
+                instance_dir / "final.txt",
+            )
+        elif options.harness == "dsh":
+            returncode, timed_out = _run_dsh(
+                docker,
+                runtime,
+                task_name,
+                profile,
+                proxy_token,
+                prompt,
+                instance_dir,
+            )
+            _copy_optional(
+                docker,
+                f"{task_name}:/tmp/pb-dsh-home/sessions",
+                instance_dir / "dsh-sessions",
+            )
+            dsh_stdout = instance_dir / f"{instance_id}.dsh.stdout.log"
+            if dsh_stdout.exists() and dsh_stdout.stat().st_size:
+                (instance_dir / "final.txt").write_text(
+                    dsh_stdout.read_text(errors="replace")
+                )
+        else:
+            raise ValueError(f"Unsupported harness: {options.harness}")
         _package_submission(docker, task_name, instance_dir / "submission.tar.gz")
-        summary = _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl")
+        summary = (
+            _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl")
+            if options.harness == "codex"
+            else _summarize_dsh(instance_dir)
+        )
         if summary["final_message"] and not (instance_dir / "final.txt").exists():
             (instance_dir / "final.txt").write_text(summary["final_message"] + "\n")
         status = (
             "timed_out"
             if timed_out
-            else ("completed" if returncode == 0 else "codex_failed")
+            else "completed" if returncode == 0 else f"{options.harness}_failed"
         )
         _print(f"[{instance_id}] {status}; submission packaged")
     except Exception as exc:  # noqa: BLE001 - a failed instance must not abort the batch or skip cleanup
@@ -795,14 +998,20 @@ def run_instance(
             "task_image": task_image,
             "task_image_tag": runtime.task_image_tag,
             "profile": profile.redacted(),
+            "harness": options.harness,
             "codex_version": runtime.codex_version,
+            "dsh_version": runtime.dsh_version,
             "programbench_version": runtime.programbench_version,
             "resources": {
                 "cpus": runtime.docker_cpus,
                 "memory": runtime.docker_memory,
                 "wall_time_seconds": runtime.wall_time_seconds,
             },
-            "codex": _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl"),
+            options.harness: (
+                _summarize_jsonl(instance_dir / f"{instance_id}.codex.jsonl")
+                if options.harness == "codex"
+                else _summarize_dsh(instance_dir)
+            ),
         }
         _write_json(instance_dir / "metadata.json", metadata)
         if not options.keep_containers:
@@ -847,6 +1056,7 @@ def _prepare_run_manifest(
     instances: list[dict],
     profile: ModelProfile,
     runtime: RuntimeConfig,
+    harness: str = "codex",
 ) -> None:
     prompt_sha256 = hashlib.sha256(runtime.prompt_path.read_bytes()).hexdigest()
     runtime_metadata = {
@@ -866,12 +1076,9 @@ def _prepare_run_manifest(
         if isinstance(existing_profile, dict) and "auth" not in existing_profile:
             existing_profile = {**existing_profile, "auth": "api_key"}
         comparisons = {
+            "harness": (existing.get("harness", "codex"), harness),
             "model profile": (existing_profile, profile.redacted()),
             "prompt": (existing.get("prompt_sha256"), prompt_sha256),
-            "Codex version": (
-                existing_runtime.get("codex_version"),
-                runtime.codex_version,
-            ),
             "ProgramBench version": (
                 existing_runtime.get("programbench_version"),
                 runtime.programbench_version,
@@ -883,10 +1090,6 @@ def _prepare_run_manifest(
             "task image namespace": (
                 existing_runtime.get("task_image_org", "programbench"),
                 runtime.task_image_org,
-            ),
-            "Codex asset image": (
-                existing_runtime.get("codex_asset_image"),
-                runtime.codex_asset_image,
             ),
             "resources": (
                 {
@@ -900,6 +1103,32 @@ def _prepare_run_manifest(
                 },
             ),
         }
+        if harness == "codex":
+            comparisons.update(
+                {
+                    "Codex version": (
+                        existing_runtime.get("codex_version"),
+                        runtime.codex_version,
+                    ),
+                    "Codex asset image": (
+                        existing_runtime.get("codex_asset_image"),
+                        runtime.codex_asset_image,
+                    ),
+                }
+            )
+        else:
+            comparisons.update(
+                {
+                    "DeepSeek Harness version": (
+                        existing_runtime.get("dsh_version"),
+                        runtime.dsh_version,
+                    ),
+                    "DeepSeek Harness asset image": (
+                        existing_runtime.get("dsh_asset_image"),
+                        runtime.dsh_asset_image,
+                    ),
+                }
+            )
         if mismatches := [
             label for label, (old, new) in comparisons.items() if old != new
         ]:
@@ -917,6 +1146,7 @@ def _prepare_run_manifest(
             "created_at": created_at,
             "updated_at": _utc_now(),
             "profile": profile.redacted(),
+            "harness": harness,
             "instances": instance_ids,
             "runtime": runtime_metadata,
             "prompt_sha256": prompt_sha256,
@@ -936,6 +1166,8 @@ def run_inference(
     if not instances:
         raise ValueError("No ProgramBench instances selected")
     if profile.auth_mode == "chatgpt":
+        if options.harness != "codex":
+            raise ValueError("ChatGPT login is only supported by the Codex harness")
         if options.workers != 1:
             raise ValueError(
                 "ChatGPT login uses one writable auth.json and requires --workers 1"
@@ -953,11 +1185,12 @@ def run_inference(
     )
     with auth_lock:
         runtime.output_root.mkdir(parents=True, exist_ok=True)
-        _prepare_run_manifest(run_dir, instances, profile, runtime)
+        _prepare_run_manifest(run_dir, instances, profile, runtime, options.harness)
         shutil.copy2(runtime.prompt_path, run_dir / "prompt.md")
         _print(f"Run directory: {run_dir}")
         _print(
-            f"Selected {len(instances)} instance(s), workers={options.workers}, profile={profile.name}"
+            f"Selected {len(instances)} instance(s), workers={options.workers}, "
+            f"profile={profile.name}, harness={options.harness}"
         )
         if options.workers == 1:
             return [
@@ -984,6 +1217,8 @@ def evaluate_run(
     workers: int,
     branch_workers: int,
     docker_cpus: int,
+    docker_memory: str = "4g",
+    live: bool = True,
     force: bool = False,
 ) -> int:
     command = [
@@ -1000,6 +1235,14 @@ def evaluate_run(
     if force:
         command.append("--force")
     environment = os.environ.copy()
+    docker_executable = environment.get("PROGRAMBENCH_DOCKER_EXECUTABLE", "docker")
+    if docker_executable != "pb-eval-docker":
+        environment["PB_EVAL_DOCKER_REAL_EXECUTABLE"] = docker_executable
+    else:
+        environment.setdefault("PB_EVAL_DOCKER_REAL_EXECUTABLE", "docker")
+    environment["PROGRAMBENCH_DOCKER_EXECUTABLE"] = "pb-eval-docker"
+    environment["PB_EVAL_DOCKER_MEMORY"] = docker_memory
+    environment["PB_EVAL_LIVE"] = "1" if live else "0"
     manifest_path = run_dir / "run.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())

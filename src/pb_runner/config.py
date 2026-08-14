@@ -92,6 +92,7 @@ class ModelProfile:
     api_key_env: str
     api_key: str = field(repr=False)
     auth_mode: str = "api_key"
+    chat_base_url: str | None = None
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     context_window: int | None = None
@@ -109,6 +110,11 @@ class ModelProfile:
             "model": self.model,
             "auth": self.auth_mode,
             "base_url": self.base_url,
+            **(
+                {"chat_base_url": self.chat_base_url}
+                if self.chat_base_url is not None
+                else {}
+            ),
             "api_key_env": self.api_key_env,
             "reasoning_effort": self.reasoning_effort,
             "reasoning_summary": self.reasoning_summary,
@@ -149,6 +155,7 @@ def load_profile(
     auth_mode = str(raw.get("auth", "api_key")).strip().lower()
     base_url = str(raw.get("base_url", "")).rstrip("/")
     api_key_env = str(raw.get("api_key_env", "")).strip()
+    chat_base_url: str | None = None
     if not model:
         raise ConfigError(f"Profile '{name}' has no model")
     if auth_mode not in _AUTH_MODES:
@@ -171,11 +178,34 @@ def load_profile(
         api_key = environment.get(api_key_env, "")
         if not api_key:
             raise ConfigError(f"Environment variable {api_key_env} is empty or unset")
+
+        raw_chat_base_url = raw.get("chat_base_url")
+        if raw_chat_base_url is not None:
+            chat_base_url = str(raw_chat_base_url).rstrip("/")
+            parsed_chat_url = urlparse(chat_base_url)
+            if (
+                parsed_chat_url.scheme not in {"http", "https"}
+                or not parsed_chat_url.netloc
+            ):
+                raise ConfigError(
+                    f"Profile '{name}' has an invalid chat_base_url: {chat_base_url!r}"
+                )
+            if (
+                parsed_chat_url.query
+                or parsed_chat_url.fragment
+                or parsed_chat_url.username
+                or parsed_chat_url.password
+            ):
+                raise ConfigError(
+                    f"Profile '{name}' chat_base_url must not contain credentials, "
+                    "a query, or a fragment"
+                )
     else:
         unsupported = sorted(
             field_name
             for field_name in (
                 "base_url",
+                "chat_base_url",
                 "api_key_env",
                 "auth_header",
                 "auth_scheme",
@@ -247,6 +277,7 @@ def load_profile(
         api_key_env=api_key_env,
         api_key=api_key,
         auth_mode=auth_mode,
+        chat_base_url=chat_base_url,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
         context_window=context_window,
@@ -279,6 +310,8 @@ class RuntimeConfig:
     programbench_version: str
     openai_auth_path: Path = Path("/openai-auth/auth.json")
     openai_auth_volume: str = "programbench-codex-openai-auth"
+    dsh_asset_image: str = "programbench-dsh-assets:0.1.0-rc.6"
+    dsh_version: str = "0.1.0-rc.6"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> RuntimeConfig:
@@ -326,4 +359,8 @@ class RuntimeConfig:
             wall_time_seconds=int(environment.get("PB_WALL_TIME_SECONDS", "21600")),
             codex_version=environment.get("CODEX_VERSION", "0.147.0"),
             programbench_version=environment.get("PROGRAMBENCH_VERSION", "1.2.4"),
+            dsh_asset_image=environment.get(
+                "PB_DSH_ASSET_IMAGE", "programbench-dsh-assets:0.1.0-rc.6"
+            ),
+            dsh_version=environment.get("DSH_VERSION", "0.1.0-rc.6"),
         )

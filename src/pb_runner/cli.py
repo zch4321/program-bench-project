@@ -4,6 +4,7 @@ import argparse
 import importlib.metadata
 import json
 import os
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,23 @@ from pb_runner.runner import (
     run_inference,
     select_instances,
 )
+
+
+def _docker_memory_limit(value: str) -> str:
+    normalized = value.strip().lower()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([bkmg]?)", normalized)
+    if match is None or float(match.group(1)) <= 0:
+        raise argparse.ArgumentTypeError(
+            "must be a positive Docker memory size, for example 4g or 512m"
+        )
+    return normalized
+
+
+def _env_enabled(name: str, default: bool = True) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _default_models_path(runtime: RuntimeConfig) -> Path:
@@ -50,6 +68,12 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
 
 def _add_inference(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", default="sol", help="Model profile name")
+    parser.add_argument(
+        "--harness",
+        choices=("codex", "dsh"),
+        default="codex",
+        help="Agent harness used for inference (default: codex)",
+    )
     parser.add_argument("--models", type=Path, help="Model profile YAML")
     parser.add_argument("--run-name", help="Name under the configured runs directory")
     parser.add_argument("--output", type=Path, help="Explicit run directory")
@@ -99,6 +123,18 @@ def _add_evaluation(
     )
     parser.add_argument(
         "--eval-docker-cpus", type=int, default=10, help="CPUs per evaluation container"
+    )
+    parser.add_argument(
+        "--eval-docker-memory",
+        type=_docker_memory_limit,
+        default=os.environ.get("PB_EVAL_DOCKER_MEMORY", "4g"),
+        help="Hard memory limit per evaluation container, including swap (default: 4g)",
+    )
+    parser.add_argument(
+        "--eval-live",
+        action=argparse.BooleanOptionalAction,
+        default=_env_enabled("PB_EVAL_LIVE"),
+        help="Stream evaluation stage, compile, and test output (default: enabled)",
     )
     parser.add_argument(
         "--force-eval",
@@ -157,6 +193,7 @@ def _run_infer_command(args: argparse.Namespace) -> tuple[Path, int]:
             workers=args.workers,
             redo=args.redo,
             keep_containers=args.keep_containers,
+            harness=args.harness,
         ),
     )
     summary = {
@@ -202,6 +239,7 @@ def _doctor(args: argparse.Namespace) -> int:
         docker = DockerClient()
         for label, image in (
             ("Codex assets", runtime.codex_asset_image),
+            ("DeepSeek Harness assets", runtime.dsh_asset_image),
             ("Responses proxy", runtime.proxy_image),
         ):
             if docker.image_exists(image):
@@ -238,7 +276,7 @@ def _doctor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pb-runner",
-        description="Run Codex CLI against ProgramBench cleanroom tasks and evaluate submissions.",
+        description="Run agent harnesses against ProgramBench cleanroom tasks and evaluate submissions.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -254,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_selection(listing)
 
     infer = subparsers.add_parser(
-        "infer", help="Run Codex inference and package submissions"
+        "infer", help="Run agent inference and package submissions"
     )
     _add_inference(infer)
 
@@ -300,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
                 workers=args.eval_workers,
                 branch_workers=args.branch_workers,
                 docker_cpus=args.eval_docker_cpus,
+                docker_memory=args.eval_docker_memory,
+                live=args.eval_live,
                 force=args.force_eval,
             )
         if args.command == "run":
@@ -311,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
                 workers=args.eval_workers,
                 branch_workers=args.branch_workers,
                 docker_cpus=args.eval_docker_cpus,
+                docker_memory=args.eval_docker_memory,
+                live=args.eval_live,
                 force=args.force_eval,
             )
             return infer_returncode or eval_returncode

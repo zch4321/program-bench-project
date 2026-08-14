@@ -4,10 +4,16 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 ALLOWED_PATHS = {
-    "/responses",
-    "/responses/compact",
-    "/v1/responses",
-    "/v1/responses/compact",
+    "responses": {
+        "/responses",
+        "/responses/compact",
+        "/v1/responses",
+        "/v1/responses/compact",
+    },
+    "chat_completions": {
+        "/chat/completions",
+        "/v1/chat/completions",
+    },
 }
 REMOTE_TOOL_TYPES = {
     "code_interpreter",
@@ -35,8 +41,8 @@ HOP_BY_HOP_HEADERS = {
 }
 
 
-def is_allowed_path(path: str) -> bool:
-    return path in ALLOWED_PATHS
+def is_allowed_path(path: str, api_mode: str = "responses") -> bool:
+    return path in ALLOWED_PATHS.get(api_mode, set())
 
 
 def blocked_tool_types(payload: Any) -> set[str]:
@@ -102,6 +108,9 @@ def create_app() -> Any:
     from starlette.background import BackgroundTask
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    api_mode = os.environ.get("PB_PROXY_API_MODE", "responses")
+    if api_mode not in ALLOWED_PATHS:
+        raise ValueError(f"Unsupported PB_PROXY_API_MODE: {api_mode}")
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -110,7 +119,7 @@ def create_app() -> Any:
     @app.post("/{path:path}")
     async def forward(path: str, request: Request) -> Any:
         incoming_path = f"/{path}"
-        if not is_allowed_path(incoming_path):
+        if not is_allowed_path(incoming_path, api_mode):
             raise HTTPException(status_code=404, detail="Path is not allowed")
 
         expected = f"Bearer {os.environ['PB_PROXY_TOKEN']}"

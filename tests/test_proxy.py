@@ -8,6 +8,13 @@ def test_proxy_allows_only_responses_paths() -> None:
     assert not is_allowed_path("/anything")
 
 
+def test_proxy_chat_mode_allows_only_chat_completions() -> None:
+    assert is_allowed_path("/v1/chat/completions", "chat_completions")
+    assert is_allowed_path("/chat/completions", "chat_completions")
+    assert not is_allowed_path("/v1/responses", "chat_completions")
+    assert not is_allowed_path("/anything", "chat_completions")
+
+
 def test_proxy_blocks_remote_tools_but_allows_local_shell() -> None:
     payload = {
         "tools": [

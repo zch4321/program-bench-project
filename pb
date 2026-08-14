@@ -13,7 +13,7 @@ fi
 command_name=${1:-help}
 if [ "$command_name" = "setup" ]; then
   shift
-  exec docker compose build "$@" runner codex-assets proxy
+  exec docker compose build "$@" runner codex-assets dsh-assets proxy
 fi
 
 if [ "$command_name" = "login" ]; then
@@ -41,7 +41,7 @@ if [ "$command_name" = "logout" ]; then
 fi
 
 if [ "${PB_SKIP_BUILD:-0}" != "1" ]; then
-  docker compose build runner codex-assets proxy
+  docker compose build runner codex-assets dsh-assets proxy
 fi
 
 if [ "$command_name" = "help" ]; then

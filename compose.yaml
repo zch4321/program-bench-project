@@ -13,8 +13,10 @@ services:
         required: false
     environment:
       CODEX_VERSION: ${CODEX_VERSION:-0.147.0}
+      DSH_VERSION: ${DSH_VERSION:-0.1.0-rc.6}
       PROGRAMBENCH_VERSION: ${PROGRAMBENCH_VERSION:-1.2.4}
       PB_CODEX_ASSET_IMAGE: ${PB_CODEX_ASSET_IMAGE:-programbench-codex-assets:0.147.0}
+      PB_DSH_ASSET_IMAGE: ${PB_DSH_ASSET_IMAGE:-programbench-dsh-assets:0.1.0-rc.6}
       PB_PROXY_IMAGE: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}
       PB_OPENAI_AUTH_PATH: /openai-auth/auth.json
       PB_OPENAI_AUTH_VOLUME: ${PB_OPENAI_AUTH_VOLUME:-programbench-codex-openai-auth}
@@ -22,6 +24,8 @@ services:
       PB_TASK_IMAGE_TAG: ${PB_TASK_IMAGE_TAG:-task_cleanroom_v6}
       PB_DOCKER_CPUS: ${PB_DOCKER_CPUS:-20}
       PB_DOCKER_MEMORY: ${PB_DOCKER_MEMORY:-60g}
+      PB_EVAL_DOCKER_MEMORY: ${PB_EVAL_DOCKER_MEMORY:-4g}
+      PB_EVAL_LIVE: ${PB_EVAL_LIVE:-1}
       PB_WALL_TIME_SECONDS: ${PB_WALL_TIME_SECONDS:-21600}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       KIMI_RESPONSES_BASE_URL: ${KIMI_RESPONSES_BASE_URL:-}
@@ -50,6 +54,14 @@ services:
       HOME: /tmp
     volumes:
       - openai-auth:/openai-auth
+
+  dsh-assets:
+    image: ${PB_DSH_ASSET_IMAGE:-programbench-dsh-assets:0.1.0-rc.6}
+    build:
+      context: .
+      dockerfile: docker/dsh.Dockerfile
+      args:
+        DSH_VERSION: ${DSH_VERSION:-0.1.0-rc.6}
 
   proxy:
     image: ${PB_PROXY_IMAGE:-programbench-codex-proxy:local}

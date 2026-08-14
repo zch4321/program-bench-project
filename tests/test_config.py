@@ -78,16 +78,18 @@ def test_load_profile_accepts_chatgpt_login_without_api_key(tmp_path: Path) -> N
     config.write_text(
         """
 profiles:
-  openai-login:
+  luna-login:
     auth: chatgpt
-    model: gpt-5.6-sol
+    model: gpt-5.6-luna
     reasoning_effort: max
 """
     )
 
-    profile = load_profile(config, "openai-login", {})
+    profile = load_profile(config, "luna-login", {})
 
     assert profile.auth_mode == "chatgpt"
+    assert profile.model == "gpt-5.6-luna"
+    assert profile.reasoning_effort == "max"
     assert profile.api_key == ""
     assert profile.api_key_env == ""
     assert profile.base_url == ""
@@ -115,6 +117,25 @@ profiles:
         load_profile(config, "with-api-field", {})
     with pytest.raises(ConfigError, match="security-sensitive"):
         load_profile(config, "with-sandbox-override", {})
+
+
+def test_load_profile_accepts_separate_chat_base_url(tmp_path: Path) -> None:
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+profiles:
+  model:
+    model: model-1
+    base_url: https://responses.example/v1
+    chat_base_url: https://chat.example/v1/
+    api_key_env: API_KEY
+"""
+    )
+
+    profile = load_profile(config, "model", {"API_KEY": "secret"})
+
+    assert profile.chat_base_url == "https://chat.example/v1"
+    assert profile.redacted()["chat_base_url"] == "https://chat.example/v1"
 
 
 def test_load_profile_rejects_chatty_invalid_url(tmp_path: Path) -> None:
