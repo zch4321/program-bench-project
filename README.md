@@ -230,6 +230,28 @@ runs/<run-name>/
 
 最终分数以 `programbench info` 的输出为准；官方评测成功完成后，`./pb eval` 会自动调用该命令。
 
+## 把 Codex rollout 转成 Markdown
+
+仓库提供了一个不依赖第三方包的解析脚本，可以把 `codex exec --json` 生成的 `.codex.jsonl` 转成便于阅读的 Markdown 时间线：
+
+```bash
+python3 scripts/codex_jsonl_to_markdown.py \
+  runs/<run-name>/<instance-id>/<instance-id>.codex.jsonl
+```
+
+默认在输入文件旁生成 `<instance-id>.rollout.md`。输出会保留 agent message，并将每条消息之后、下一条消息之前的工具调用按类型聚合，列出调用次数、失败数和未完成数；末尾还会汇总 Token 用量及错误。
+
+需要查看每次工具调用的简短摘要时添加 `--details`；输出到标准输出时使用 `-o -`：
+
+```bash
+python3 scripts/codex_jsonl_to_markdown.py \
+  runs/<run-name>/<instance-id>/<instance-id>.codex.jsonl \
+  --details \
+  -o -
+```
+
+可选参数 `--include-reasoning` 会加入 Codex 提供的 reasoning summary，`--strict` 会在遇到损坏的 JSONL 行时立即失败。默认模式会跳过损坏行，并在 Markdown 末尾记录解析警告。
+
 ## 可复现性与隔离措施
 
 - 默认固定使用 ProgramBench `1.2.4` 和 Codex CLI `0.147.0`。
