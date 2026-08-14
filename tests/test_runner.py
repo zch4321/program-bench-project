@@ -6,6 +6,7 @@ import pytest
 from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.runner import (
     InferenceOptions,
+    _build_task_image,
     _kimi_config,
     _prepare_kimi_config,
     _prepare_run_manifest,
@@ -67,6 +68,48 @@ def test_instance_image_accepts_registry_namespace() -> None:
     )
 
 
+def test_task_image_cache_key_includes_build_inputs(tmp_path: Path) -> None:
+    class RecordingDocker:
+        def run(self, args: list[str], **kwargs: object) -> None:
+            pass
+
+        def image_exists(self, image: str) -> bool:
+            return image == "codex-assets:test"
+
+        def image_id(self, image: str) -> str:
+            return {
+                "programbench/owner_1776_repo.abc1234:task_cleanroom_v6": "source-id",
+                "codex-assets:test": "asset-id",
+            }[image]
+
+    dockerfile = tmp_path / "task.Dockerfile"
+    wrapper = tmp_path / "bwrap-agent-wrapper.sh"
+    dockerfile.write_text("FROM scratch\n")
+    wrapper.write_text("#!/bin/sh\n")
+    runtime = type(
+        "Runtime",
+        (),
+        {
+            "task_image_tag": "task_cleanroom_v6",
+            "task_image_org": "programbench",
+            "codex_asset_image": "codex-assets:test",
+            "dsh_asset_image": "dsh-assets:test",
+            "kimi_asset_image": "kimi-assets:test",
+            "task_dockerfile": dockerfile,
+        },
+    )()
+
+    _, first = _build_task_image(
+        RecordingDocker(), runtime, "owner__repo.abc1234", "codex"
+    )
+    wrapper.write_text("#!/bin/sh\n# changed\n")
+    _, second = _build_task_image(
+        RecordingDocker(), runtime, "owner__repo.abc1234", "codex"
+    )
+
+    assert first != second
+
+
 def test_codex_command_is_noninteractive_and_does_not_receive_upstream_key() -> None:
     args = codex_exec_args("task", _profile(), "proxy-token")
     rendered = " ".join(args)
@@ -78,6 +121,7 @@ def test_codex_command_is_noninteractive_and_does_not_receive_upstream_key() -> 
     assert "agents.enabled=false" in args
     assert "upstream-secret" not in rendered
     assert "proxy-token" in rendered
+    assert args[args.index("--user") + 1] == "agent"
 
 
 def test_chatgpt_codex_command_uses_native_auth_and_protects_login_dir() -> None:
@@ -101,6 +145,18 @@ def test_chatgpt_codex_command_uses_native_auth_and_protects_login_dir() -> None
     )
     assert '"/tmp/pb-codex-home" = "deny"' in permissions
     assert '"enabled" = false' in permissions
+    assert args[args.index("--user") + 1] == "root"
+
+
+def test_codex_bwrap_wrapper_does_not_use_unsupported_setuid_mode() -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    dockerfile = (project_root / "docker" / "task.Dockerfile").read_text()
+    wrapper = (project_root / "docker" / "bwrap-agent-wrapper.sh").read_text()
+
+    assert "chmod 4755" not in dockerfile
+    assert "bwrap-agent-wrapper.sh" in dockerfile
+    assert "id -u agent" in wrapper
+    assert "--uid" in wrapper
 
 
 def test_dsh_command_is_headless_and_does_not_receive_upstream_key() -> None:
@@ -314,6 +370,7 @@ def test_start_task_mounts_chatgpt_auth_and_connects_model_network() -> None:
         for call in docker.calls
     )
     run_call = docker.calls[0]
+    assert run_call[run_call.index("--user") + 1] == "root"
     for capability in ("SYS_ADMIN", "SYS_CHROOT", "SETUID", "SETGID"):
         assert capability in run_call
     assert "seccomp=unconfined" in run_call
@@ -329,10 +386,24 @@ def test_start_task_mounts_chatgpt_auth_and_connects_model_network() -> None:
         "600",
         "/tmp/pb-codex-home/auth.json",
     ] in docker.calls
+    assert [
+        "exec",
+        "--user",
+        "root",
+        "task-name",
+        "chmod",
+        "0777",
+        "/workspace",
+    ] in docker.calls
     sandbox_calls = [call for call in docker.calls if "sandbox" in call]
-    assert len(sandbox_calls) == 2
+    assert len(sandbox_calls) == 3
+    assert all(call[call.index("--user") + 1] == "root" for call in sandbox_calls)
     assert any(
         "/tmp/pb-codex-home/auth.json" in call and "!" in call for call in sandbox_calls
+    )
+    assert any(
+        any("id -u agent" in argument for argument in call)
+        for call in sandbox_calls
     )
 
 

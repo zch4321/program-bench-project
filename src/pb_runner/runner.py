@@ -164,7 +164,23 @@ def _build_task_image(
         raise RuntimeError(
             f"{harness} asset image '{asset_image}' is missing. Run ./pb setup first."
         )
-    identity = f"{docker.image_id(source_image)}:{docker.image_id(asset_image)}"
+    build_inputs = hashlib.sha256()
+    for path in (
+        runtime.task_dockerfile,
+        runtime.task_dockerfile.parent / "bwrap-agent-wrapper.sh",
+    ):
+        if path.is_file():
+            build_inputs.update(path.name.encode())
+            build_inputs.update(b"\0")
+            build_inputs.update(path.read_bytes())
+            build_inputs.update(b"\0")
+    identity = ":".join(
+        (
+            docker.image_id(source_image),
+            docker.image_id(asset_image),
+            build_inputs.hexdigest(),
+        )
+    )
     task_image = (
         f"programbench-{harness}-task:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
     )
@@ -304,6 +320,7 @@ def _start_task(
         raise ValueError(f"Unsupported harness: {harness}")
     if chatgpt_auth_volume and harness != "codex":
         raise ValueError("ChatGPT login is only supported by the Codex harness")
+    container_user = "root" if chatgpt_auth_volume else "agent"
     run_args = [
         "run",
         "--detach",
@@ -312,7 +329,7 @@ def _start_task(
         "--network",
         network_name,
         "--user",
-        "agent",
+        container_user,
         "--workdir",
         "/workspace",
         "--cpus",
@@ -381,7 +398,16 @@ def _start_task(
         )
     if chatgpt_auth_volume:
         docker.run(
-            ["exec", "--user", "root", task_name, "chown", "-R", "agent", _CODEX_HOME]
+            [
+                "exec",
+                "--user",
+                "root",
+                task_name,
+                "chown",
+                "-R",
+                "root:root",
+                _CODEX_HOME,
+            ]
         )
         docker.run(["exec", "--user", "root", task_name, "chmod", "700", _CODEX_HOME])
         docker.run(
@@ -399,12 +425,18 @@ def _start_task(
             [
                 "exec",
                 "--user",
-                "agent",
+                "root",
                 task_name,
                 "test",
                 "-s",
                 f"{_CODEX_HOME}/auth.json",
             ]
+        )
+        # Bubblewrap needs to create temporary mount points at the workspace
+        # root. The installed wrapper still drops commands inside the sandbox
+        # back to the unprivileged `agent` user.
+        docker.run(
+            ["exec", "--user", "root", task_name, "chmod", "0777", "/workspace"]
         )
         _verify_chatgpt_sandbox(docker, task_name)
         # The Codex parent process needs OpenAI access. Model-generated commands
@@ -442,7 +474,7 @@ def _chatgpt_sandbox_args(task_name: str, command: list[str]) -> list[str]:
     args = [
         "exec",
         "--user",
-        "agent",
+        "root",
         "--workdir",
         "/workspace",
         "--env",
@@ -467,7 +499,7 @@ def _verify_chatgpt_sandbox(docker: DockerClient, task_name: str) -> None:
         [
             "exec",
             "--user",
-            "agent",
+            "root",
             task_name,
             "mkdir",
             "-p",
@@ -485,15 +517,26 @@ def _verify_chatgpt_sandbox(docker: DockerClient, task_name: str) -> None:
             _chatgpt_sandbox_args(task_name, ["/usr/bin/touch", probe]),
             timeout=30,
         )
-        docker.run(["exec", "--user", "agent", task_name, "/usr/bin/test", "-f", probe])
+        docker.run(
+            _chatgpt_sandbox_args(
+                task_name,
+                [
+                    "/bin/sh",
+                    "-c",
+                    'test "$(id -u)" = "$(id -u agent)"',
+                ],
+            ),
+            timeout=30,
+        )
+        docker.run(["exec", "--user", "root", task_name, "/usr/bin/test", "-f", probe])
     except Exception as exc:
         raise RuntimeError(
             "Codex sandbox preflight failed; refusing to expose the OpenAI login "
-            "to an unsandboxed benchmark task"
+            f"to an unsandboxed benchmark task: {exc}"
         ) from exc
     finally:
         docker.run(
-            ["exec", "--user", "agent", task_name, "/usr/bin/unlink", probe],
+            ["exec", "--user", "root", task_name, "/usr/bin/unlink", probe],
             check=False,
         )
 
@@ -552,11 +595,12 @@ def codex_exec_args(
             }
         )
 
+    codex_user = "root" if profile.auth_mode == "chatgpt" else "agent"
     args = [
         "exec",
         "--interactive",
         "--user",
-        "agent",
+        codex_user,
         "--workdir",
         "/workspace",
         "--env",
@@ -869,7 +913,7 @@ def _package_submission(
         [
             "exec",
             "--user",
-            "agent",
+            "root",
             task_name,
             "/bin/sh",
             "-c",
