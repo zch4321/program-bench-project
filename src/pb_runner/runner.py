@@ -13,11 +13,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, TextIO
 
 from programbench.utils.instance_filters import filter_instances
 from programbench.utils.load_data import load_all_instances
@@ -27,9 +28,140 @@ from pb_runner.docker_cli import DockerClient
 
 _PRINT_LOCK = threading.Lock()
 _CODEX_HOME = "/tmp/pb-codex-home"
+_DSH_HOME = "/tmp/pb-dsh-home"
+_DSH_SESSION_ROOT = f"{_DSH_HOME}/sessions"
+_DSH_STREAM_STOP = f"{_DSH_HOME}/.pb-session-stream-stop"
 _KIMI_HOME = "/tmp/pb-kimi-home"
 _KIMI_USER_HOME = "/tmp/pb-kimi-user-home"
 _KIMI_MODEL_ALIAS = "programbench/model"
+
+_CODEX_SESSION_PATH_SCRIPT = r"""
+session_root=$1
+session_id=$2
+count=0
+
+walk_sessions() {
+  for entry in "$1"/*; do
+    [ -e "$entry" ] || continue
+    if [ -d "$entry" ]; then
+      walk_sessions "$entry"
+      continue
+    fi
+    [ -f "$entry" ] || continue
+    case "${entry##*/}" in
+      *"$session_id"*.jsonl)
+        printf '%s\n' "$entry"
+        count=$((count + 1))
+        ;;
+    esac
+  done
+}
+
+walk_sessions "$session_root"
+[ "$count" -eq 1 ]
+"""
+
+_DSH_SESSION_STREAM_SCRIPT = r"""
+const fs = require("fs");
+const path = require("path");
+
+const root = process.argv[1];
+const stop = process.argv[2];
+let session = null;
+let offset = 0;
+
+function sessionFiles(directory) {
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const files = [];
+  for (const entry of entries) {
+    const fullPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...sessionFiles(fullPath));
+    } else if (entry.isFile() && entry.name === "session.jsonl") {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function delegationDepth(file) {
+  let descriptor;
+  try {
+    descriptor = fs.openSync(file, "r");
+    const buffer = Buffer.alloc(4096);
+    const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    const newline = buffer.subarray(0, length).indexOf(10);
+    if (newline < 0) return Number.MAX_SAFE_INTEGER;
+    const event = JSON.parse(buffer.subarray(0, newline).toString("utf8"));
+    if (event.type === "session") {
+      return Number(event.delegationDepth ?? 0);
+    }
+  } catch {
+    return Number.MAX_SAFE_INTEGER;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function locateSession() {
+  const files = sessionFiles(root);
+  files.sort((left, right) => {
+    const depthDifference = delegationDepth(left) - delegationDepth(right);
+    if (depthDifference !== 0) return depthDifference;
+    return left.localeCompare(right);
+  });
+  return files[0] ?? null;
+}
+
+function drain() {
+  if (session === null) session = locateSession();
+  if (session === null) return;
+  let descriptor;
+  try {
+    const size = fs.statSync(session).size;
+    if (size <= offset) return;
+    const buffer = Buffer.allocUnsafe(size - offset);
+    descriptor = fs.openSync(session, "r");
+    let total = 0;
+    while (total < buffer.length) {
+      const length = fs.readSync(
+        descriptor,
+        buffer,
+        total,
+        buffer.length - total,
+        offset + total,
+      );
+      if (length === 0) break;
+      total += length;
+    }
+    if (total > 0) {
+      process.stdout.write(buffer.subarray(0, total));
+      offset += total;
+    }
+  } catch {
+    // The writer may be replacing or extending the file. Retry on the next tick.
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
+function tick() {
+  drain();
+  if (fs.existsSync(stop)) {
+    drain();
+    return;
+  }
+  setTimeout(tick, 250);
+}
+
+tick();
+"""
 
 
 def _print(message: str) -> None:
@@ -313,7 +445,7 @@ def _start_task(
 ) -> None:
     harness_homes = {
         "codex": _CODEX_HOME,
-        "dsh": "/tmp/pb-dsh-home",
+        "dsh": _DSH_HOME,
         "kimi": _KIMI_HOME,
     }
     if harness not in harness_homes:
@@ -620,7 +752,6 @@ def codex_exec_args(
             profile.model,
             "--cd",
             "/workspace",
-            "--ephemeral",
             "--ignore-user-config",
             "--ignore-rules",
             "--skip-git-repo-check",
@@ -633,7 +764,8 @@ def codex_exec_args(
     )
     if profile.auth_mode == "api_key":
         args.insert(
-            args.index("--ephemeral"), "--dangerously-bypass-approvals-and-sandbox"
+            args.index("--ignore-user-config"),
+            "--dangerously-bypass-approvals-and-sandbox",
         )
     for key, value in configs.items():
         args.extend(["--config", f"{key}={_toml_literal(value)}"])
@@ -670,6 +802,171 @@ def _run_codex(
             return None, True
 
 
+def dsh_session_stream_args(task_name: str) -> list[str]:
+    return [
+        "exec",
+        "--user",
+        "agent",
+        task_name,
+        "/opt/dsh/bin/node",
+        "-e",
+        _DSH_SESSION_STREAM_SCRIPT,
+        _DSH_SESSION_ROOT,
+        _DSH_STREAM_STOP,
+    ]
+
+
+def _dsh_usage_count(usage: dict[str, Any], key: str) -> int:
+    value = usage.get(key, 0)
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dsh_progress_message(
+    event: dict[str, Any], tool_names: dict[str, str]
+) -> str | None:
+    event_type = event.get("type")
+    data = event.get("data")
+    if not isinstance(data, dict):
+        data = {}
+
+    turn = data.get("turn", "?")
+    step = data.get("step", "?")
+    if event_type == "turn/start":
+        return f"turn {turn} started"
+    if event_type == "step/start":
+        return f"step {turn}.{step} started"
+    if event_type == "request/context":
+        model = data.get("model", "model")
+        context = data.get("contextWindow")
+        suffix = f", context={context}" if context is not None else ""
+        return f"requesting {model}{suffix}"
+    if event_type == "tool/call":
+        call_id = str(data.get("callId", ""))
+        name = str(data.get("name", "tool"))
+        if call_id:
+            tool_names[call_id] = name
+        return f"tool {name} started"
+    if event_type == "tool/result":
+        message = data.get("message")
+        if not isinstance(message, dict):
+            message = {}
+        source = message.get("source")
+        if not isinstance(source, dict):
+            source = {}
+        call_id = str(source.get("callId", ""))
+        name = tool_names.get(call_id, "tool")
+        contents = message.get("content")
+        failed = bool(data.get("error")) or (
+            isinstance(contents, list)
+            and any(
+                isinstance(part, dict) and bool(part.get("isError"))
+                for part in contents
+            )
+        )
+        return f"tool {name} {'failed' if failed else 'finished'}"
+    if event_type == "assistant/message":
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return f"step {turn}.{step} model response"
+        return (
+            f"step {turn}.{step} model response "
+            f"(input={_dsh_usage_count(usage, 'inputTokens')}, "
+            f"cached={_dsh_usage_count(usage, 'cacheReadTokens')}, "
+            f"output={_dsh_usage_count(usage, 'outputTokens')}, "
+            f"reasoning={_dsh_usage_count(usage, 'reasoningTokens')})"
+        )
+    if event_type == "turn/end":
+        reason = data.get("reason")
+        if isinstance(reason, dict):
+            reason = reason.get("kind")
+        return f"turn {turn} {reason or 'finished'}"
+    if event_type == "error":
+        detail = data.get("message") or data.get("error") or "unknown error"
+        if isinstance(detail, dict):
+            detail = detail.get("message") or detail.get("code") or "unknown error"
+        rendered = str(detail).replace("\r", " ").replace("\n", " ")[:200]
+        return f"error: {rendered}"
+    return None
+
+
+def _capture_dsh_session_stream(
+    source: TextIO,
+    destination: TextIO,
+    instance_id: str,
+) -> None:
+    tool_names: dict[str, str] = {}
+    for line in source:
+        destination.write(line)
+        destination.flush()
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        message = _dsh_progress_message(event, tool_names)
+        if message:
+            _print(f"[{instance_id}] dsh: {message}")
+
+
+def _start_dsh_session_stream(
+    docker: DockerClient,
+    task_name: str,
+    destination: TextIO,
+    instance_id: str,
+) -> tuple[subprocess.Popen[str], threading.Thread]:
+    docker.run(
+        ["exec", "--user", "agent", task_name, "rm", "-f", _DSH_STREAM_STOP],
+        check=False,
+        timeout=10,
+    )
+    process = docker.popen(
+        dsh_session_stream_args(task_name),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert process.stdout is not None
+    thread = threading.Thread(
+        target=_capture_dsh_session_stream,
+        args=(process.stdout, destination, instance_id),
+        daemon=True,
+    )
+    thread.start()
+    return process, thread
+
+
+def _stop_dsh_session_stream(
+    docker: DockerClient,
+    task_name: str,
+    process: subprocess.Popen[str],
+    thread: threading.Thread,
+    instance_id: str,
+) -> None:
+    docker.run(
+        ["exec", "--user", "agent", task_name, "touch", _DSH_STREAM_STOP],
+        check=False,
+        timeout=10,
+    )
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    thread.join(timeout=10)
+    if thread.is_alive():
+        _print(f"[{instance_id}] dsh: session stream did not stop cleanly")
+    if process.returncode:
+        _print(
+            f"[{instance_id}] dsh: session stream exited with {process.returncode}; "
+            "the final artifact copy will be used"
+        )
+
+
 def dsh_exec_args(
     task_name: str,
     profile: ModelProfile,
@@ -696,7 +993,7 @@ def dsh_exec_args(
         "--env",
         f"PB_DSH_REASONING_EFFORT={reasoning_effort}",
         "--env",
-        "DSH_HOME=/tmp/pb-dsh-home",
+        f"DSH_HOME={_DSH_HOME}",
         "--env",
         "DSH_PERMISSION_MODE=danger-full-access",
         "--env",
@@ -727,21 +1024,49 @@ def _run_dsh(
 ) -> tuple[int | None, bool]:
     stdout_path = instance_dir / f"{instance_dir.name}.dsh.stdout.log"
     stderr_path = instance_dir / f"{instance_dir.name}.dsh.stderr.log"
-    with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr:
-        process = docker.popen(
-            dsh_exec_args(task_name, profile, proxy_token, prompt),
-            stdout=stdout,
-            stderr=stderr,
-        )
+    trace_path = instance_dir / f"{instance_dir.name}.dsh.jsonl"
+    with (
+        stdout_path.open("w") as stdout,
+        stderr_path.open("w") as stderr,
+        trace_path.open("w") as trace,
+    ):
+        stream_process: subprocess.Popen[str] | None = None
+        stream_thread: threading.Thread | None = None
         try:
-            process.communicate(timeout=runtime.wall_time_seconds)
-            return process.returncode, False
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            docker.run(["stop", "--time", "10", task_name], check=False, timeout=30)
-            docker.run(["start", task_name], timeout=30)
-            return None, True
+            stream_process, stream_thread = _start_dsh_session_stream(
+                docker, task_name, trace, instance_dir.name
+            )
+        except OSError as exc:
+            _print(
+                f"[{instance_dir.name}] dsh: could not start session stream: {exc}; "
+                "the final artifact copy will be used"
+            )
+        try:
+            process = docker.popen(
+                dsh_exec_args(task_name, profile, proxy_token, prompt),
+                stdout=stdout,
+                stderr=stderr,
+            )
+            try:
+                process.communicate(timeout=runtime.wall_time_seconds)
+                return process.returncode, False
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                docker.run(
+                    ["stop", "--time", "10", task_name], check=False, timeout=30
+                )
+                docker.run(["start", task_name], timeout=30)
+                return None, True
+        finally:
+            if stream_process is not None and stream_thread is not None:
+                _stop_dsh_session_stream(
+                    docker,
+                    task_name,
+                    stream_process,
+                    stream_thread,
+                    instance_dir.name,
+                )
 
 
 def _kimi_reasoning_effort(profile: ModelProfile) -> str:
@@ -906,6 +1231,212 @@ def _copy_optional(docker: DockerClient, source: str, destination: Path) -> None
     docker.run(["cp", source, str(destination)], check=False, timeout=300)
 
 
+def _copy_required(
+    docker: DockerClient,
+    source: str,
+    destination: Path,
+    artifact_name: str,
+) -> None:
+    result = docker.run(
+        ["cp", source, str(destination)], check=False, timeout=300
+    )
+    if result.returncode:
+        detail = (result.stdout or "").strip()[-1000:]
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"Failed to collect {artifact_name}{suffix}")
+
+
+def _read_codex_session_id(instance_dir: Path) -> str:
+    trace_path = instance_dir / f"{instance_dir.name}.codex.jsonl"
+    try:
+        with trace_path.open(errors="replace") as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "thread.started":
+                    continue
+                raw_session_id = event.get("thread_id")
+                try:
+                    return str(uuid.UUID(str(raw_session_id)))
+                except (AttributeError, TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        "Codex emitted an invalid thread.started session ID"
+                    ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Cannot read Codex JSONL trace: {exc}") from exc
+    raise RuntimeError("Codex JSONL trace did not contain thread.started")
+
+
+def _find_codex_rollout(
+    docker: DockerClient,
+    task_name: str,
+    session_id: str,
+) -> PurePosixPath:
+    session_root = f"{_CODEX_HOME}/sessions"
+    result = docker.run(
+        [
+            "exec",
+            "--user",
+            "root",
+            task_name,
+            "/bin/sh",
+            "-c",
+            _CODEX_SESSION_PATH_SCRIPT,
+            "pb-find-codex-session",
+            session_root,
+            session_id,
+        ],
+        check=False,
+        timeout=30,
+    )
+    prefix = f"{session_root}/"
+    candidates = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip().startswith(prefix)
+    ]
+    if result.returncode or len(candidates) != 1:
+        detail = (result.stdout or "").strip()[-1000:]
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(
+            f"Expected exactly one Codex rollout for session {session_id}{suffix}"
+        )
+    return PurePosixPath(candidates[0])
+
+
+def _validate_codex_rollout(path: Path, session_id: str) -> None:
+    try:
+        with path.open(errors="replace") as handle:
+            event = json.loads(handle.readline())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read copied Codex rollout: {exc}") from exc
+    event_type = event.get("type") if isinstance(event, dict) else None
+    payload = event.get("payload") if isinstance(event, dict) else None
+    recorded_ids = (
+        {str(payload.get("id", "")), str(payload.get("session_id", ""))}
+        if isinstance(payload, dict)
+        else set()
+    )
+    if event_type != "session_meta" or session_id not in recorded_ids:
+        raise RuntimeError(
+            "Copied Codex rollout does not match the current thread.started session"
+        )
+
+
+def _collect_codex_session(
+    docker: DockerClient,
+    task_name: str,
+    instance_dir: Path,
+) -> Path:
+    session_id = _read_codex_session_id(instance_dir)
+    source = _find_codex_rollout(docker, task_name, session_id)
+    session_root = PurePosixPath(_CODEX_HOME) / "sessions"
+    try:
+        relative = source.relative_to(session_root)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Unsafe Codex rollout path returned by container: {source}"
+        ) from exc
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        raise RuntimeError(f"Unsafe Codex rollout path returned by container: {source}")
+
+    destination = (instance_dir / "codex-sessions").joinpath(*relative.parts)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _copy_required(
+        docker,
+        f"{task_name}:{source}",
+        destination,
+        "Codex native session rollout",
+    )
+    _validate_codex_rollout(destination, session_id)
+    _write_json(
+        instance_dir / "codex-session.json",
+        {
+            "session_id": session_id,
+            "rollout": str(destination.relative_to(instance_dir)).replace("\\", "/"),
+        },
+    )
+    return destination
+
+
+def _collect_kimi_sessions(
+    docker: DockerClient,
+    task_name: str,
+    instance_dir: Path,
+) -> None:
+    session_dir = instance_dir / "kimi-sessions"
+    index_path = instance_dir / "kimi-session-index.jsonl"
+    _copy_required(
+        docker,
+        f"{task_name}:{_KIMI_HOME}/sessions",
+        session_dir,
+        "Kimi sessions",
+    )
+    _copy_required(
+        docker,
+        f"{task_name}:{_KIMI_HOME}/session_index.jsonl",
+        index_path,
+        "Kimi session index",
+    )
+    if not any(
+        path.is_file() and path.stat().st_size > 0
+        for path in session_dir.rglob("state.json")
+    ):
+        raise RuntimeError("Kimi sessions did not contain state.json")
+    if not any(
+        path.is_file() and path.stat().st_size > 0
+        for path in session_dir.rglob("wire.jsonl")
+    ):
+        raise RuntimeError("Kimi sessions did not contain a replayable wire.jsonl")
+    if not index_path.is_file() or index_path.stat().st_size == 0:
+        raise RuntimeError("Kimi session index is empty")
+
+
+def _dsh_session_priority(path: Path) -> tuple[int, str]:
+    try:
+        with path.open(errors="replace") as handle:
+            event = json.loads(handle.readline())
+        depth = event.get("delegationDepth") if isinstance(event, dict) else None
+        if isinstance(depth, int) and not isinstance(depth, bool):
+            return depth, str(path)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return 1_000_000, str(path)
+
+
+def _sync_dsh_trace(instance_dir: Path) -> Path:
+    session_dir = instance_dir / "dsh-sessions"
+    sessions = sorted(session_dir.rglob("session.jsonl"), key=_dsh_session_priority)
+    if not sessions:
+        compressed = list(session_dir.rglob("session.jsonl.zstd"))
+        if compressed:
+            raise RuntimeError(
+                "DSH produced only compressed session logs; rebuild the DSH asset "
+                "image so the ProgramBench JSONL persistence patch is applied"
+            )
+        raise RuntimeError("DSH completed without an uncompressed session.jsonl")
+    destination = instance_dir / f"{instance_dir.name}.dsh.jsonl"
+    shutil.copyfile(sessions[0], destination)
+    return sessions[0]
+
+
+def _collect_dsh_sessions(
+    docker: DockerClient,
+    task_name: str,
+    instance_dir: Path,
+) -> Path:
+    destination = instance_dir / "dsh-sessions"
+    _copy_required(
+        docker,
+        f"{task_name}:{_DSH_SESSION_ROOT}",
+        destination,
+        "DSH sessions",
+    )
+    return _sync_dsh_trace(instance_dir)
+
+
 def _package_submission(
     docker: DockerClient, task_name: str, destination: Path
 ) -> None:
@@ -959,6 +1490,31 @@ def _summarize_jsonl(path: Path) -> dict[str, Any]:
         if event.get("type") in {"error", "turn.failed"}:
             errors.append(event)
     return {"usage": usage, "final_message": final_message, "errors": errors}
+
+
+def _summarize_codex(instance_dir: Path) -> dict[str, Any]:
+    summary = _summarize_jsonl(
+        instance_dir / f"{instance_dir.name}.codex.jsonl"
+    )
+    session_dir = instance_dir / "codex-sessions"
+    summary["session_files"] = sorted(
+        str(path.relative_to(instance_dir)).replace("\\", "/")
+        for path in session_dir.rglob("*")
+        if path.is_file()
+    )
+    manifest_path = instance_dir / "codex-session.json"
+    session_id: str | None = None
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            if isinstance(manifest, dict) and isinstance(
+                manifest.get("session_id"), str
+            ):
+                session_id = manifest["session_id"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    summary["session_id"] = session_id
+    return summary
 
 
 def require_chatgpt_auth(runtime: RuntimeConfig) -> None:
@@ -1153,7 +1709,7 @@ def _summarize_kimi(instance_dir: Path) -> dict[str, Any]:
 
 def _summarize_harness(instance_dir: Path, harness: str) -> dict[str, Any]:
     if harness == "codex":
-        return _summarize_jsonl(instance_dir / f"{instance_dir.name}.codex.jsonl")
+        return _summarize_codex(instance_dir)
     if harness == "dsh":
         return _summarize_dsh(instance_dir)
     if harness == "kimi":
@@ -1187,6 +1743,7 @@ def run_instance(
     timed_out = False
     status = "failed"
     error: str | None = None
+    artifact_error: str | None = None
 
     _print(f"[{instance_id}] preparing cleanroom")
     try:
@@ -1249,6 +1806,14 @@ def run_instance(
                 prompt,
                 instance_dir,
             )
+            try:
+                _collect_codex_session(docker, task_name, instance_dir)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                artifact_error = f"{type(exc).__name__}: {exc}"
+                _print(
+                    f"[{instance_id}] codex artifact collection failed: {exc}; "
+                    "the submission will still be packaged"
+                )
             _copy_optional(
                 docker,
                 f"{task_name}:/tmp/pb-final-message.txt",
@@ -1264,11 +1829,14 @@ def run_instance(
                 prompt,
                 instance_dir,
             )
-            _copy_optional(
-                docker,
-                f"{task_name}:/tmp/pb-dsh-home/sessions",
-                instance_dir / "dsh-sessions",
-            )
+            try:
+                _collect_dsh_sessions(docker, task_name, instance_dir)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                artifact_error = f"{type(exc).__name__}: {exc}"
+                _print(
+                    f"[{instance_id}] dsh artifact collection failed: {exc}; "
+                    "the submission will still be packaged"
+                )
             dsh_stdout = instance_dir / f"{instance_id}.dsh.stdout.log"
             if dsh_stdout.exists() and dsh_stdout.stat().st_size:
                 (instance_dir / "final.txt").write_text(
@@ -1284,16 +1852,14 @@ def run_instance(
                 prompt,
                 instance_dir,
             )
-            _copy_optional(
-                docker,
-                f"{task_name}:{_KIMI_HOME}/sessions",
-                instance_dir / "kimi-sessions",
-            )
-            _copy_optional(
-                docker,
-                f"{task_name}:{_KIMI_HOME}/session_index.jsonl",
-                instance_dir / "kimi-session-index.jsonl",
-            )
+            try:
+                _collect_kimi_sessions(docker, task_name, instance_dir)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                artifact_error = f"{type(exc).__name__}: {exc}"
+                _print(
+                    f"[{instance_id}] kimi artifact collection failed: {exc}; "
+                    "the submission will still be packaged"
+                )
         else:
             raise ValueError(f"Unsupported harness: {options.harness}")
         _package_submission(docker, task_name, instance_dir / "submission.tar.gz")
@@ -1305,6 +1871,10 @@ def run_instance(
             if timed_out
             else "completed" if returncode == 0 else f"{options.harness}_failed"
         )
+        if artifact_error:
+            error = artifact_error
+            if status == "completed":
+                status = f"{options.harness}_artifact_failed"
         _print(f"[{instance_id}] {status}; submission packaged")
     except Exception as exc:  # noqa: BLE001 - a failed instance must not abort the batch or skip cleanup
         error = f"{type(exc).__name__}: {exc}"

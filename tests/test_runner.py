@@ -1,3 +1,6 @@
+import io
+import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -7,16 +10,24 @@ from pb_runner.config import ModelProfile, RuntimeConfig
 from pb_runner.runner import (
     InferenceOptions,
     _build_task_image,
+    _capture_dsh_session_stream,
+    _collect_codex_session,
+    _collect_kimi_sessions,
+    _copy_required,
+    _dsh_progress_message,
     _kimi_config,
     _prepare_kimi_config,
     _prepare_run_manifest,
     _proxy_env_file,
     _start_task,
+    _summarize_codex,
     _summarize_dsh,
     _summarize_kimi,
+    _sync_dsh_trace,
     chatgpt_auth_lock,
     codex_exec_args,
     dsh_exec_args,
+    dsh_session_stream_args,
     evaluate_run,
     instance_image,
     kimi_exec_args,
@@ -116,7 +127,9 @@ def test_codex_command_is_noninteractive_and_does_not_receive_upstream_key() -> 
 
     assert "/opt/codex/vendor/bin/codex exec" in rendered
     assert "--json" in args
+    assert "--ephemeral" not in args
     assert "--dangerously-bypass-approvals-and-sandbox" in args
+    assert 'history.persistence="none"' in args
     assert 'web_search="disabled"' in args
     assert "agents.enabled=false" in args
     assert "upstream-secret" not in rendered
@@ -171,6 +184,101 @@ def test_dsh_command_is_headless_and_does_not_receive_upstream_key() -> None:
     assert "upstream-secret" not in rendered
     assert "DEEPSEEK_API_KEY=proxy-token" in args
     assert args[-1] == "solve the task"
+
+
+def test_dsh_session_stream_uses_bundled_node_and_internal_session_root() -> None:
+    args = dsh_session_stream_args("task")
+
+    assert args[:4] == ["exec", "--user", "agent", "task"]
+    assert "/opt/dsh/bin/node" in args
+    assert "/tmp/pb-dsh-home/sessions" in args
+    assert "/tmp/pb-dsh-home/.pb-session-stream-stop" in args
+    script = args[args.index("-e") + 1]
+    assert 'entry.name === "session.jsonl"' in script
+    assert "delegationDepth" in script
+
+
+def test_dsh_session_stream_preserves_jsonl_and_prints_concise_progress(
+    monkeypatch,
+) -> None:
+    lines = [
+        '{"type":"turn/start","data":{"turn":1}}\n',
+        '{"type":"step/start","data":{"turn":1,"step":1}}\n',
+        (
+            '{"type":"tool/call","data":{"turn":1,"step":1,'
+            '"callId":"call-1","name":"bash","arguments":{"command":"secret"}}}\n'
+        ),
+        (
+            '{"type":"tool/result","data":{"turn":1,"step":1,'
+            '"message":{"source":{"callId":"call-1"},"content":[]}}}\n'
+        ),
+        (
+            '{"type":"assistant/message","data":{"turn":1,"step":1,'
+            '"message":{"content":"must not be printed"},"usage":'
+            '{"inputTokens":10,"cacheReadTokens":4,"outputTokens":6,'
+            '"reasoningTokens":3}}}\n'
+        ),
+        (
+            '{"type":"turn/end","data":{"turn":1,'
+            '"reason":{"kind":"completed"}}}\n'
+        ),
+    ]
+    source = io.StringIO("".join(lines))
+    destination = io.StringIO()
+    progress: list[str] = []
+    monkeypatch.setattr("pb_runner.runner._print", progress.append)
+
+    _capture_dsh_session_stream(source, destination, "owner__repo.abc1234")
+
+    assert destination.getvalue() == "".join(lines)
+    assert progress == [
+        "[owner__repo.abc1234] dsh: turn 1 started",
+        "[owner__repo.abc1234] dsh: step 1.1 started",
+        "[owner__repo.abc1234] dsh: tool bash started",
+        "[owner__repo.abc1234] dsh: tool bash finished",
+        (
+            "[owner__repo.abc1234] dsh: step 1.1 model response "
+            "(input=10, cached=4, output=6, reasoning=3)"
+        ),
+        "[owner__repo.abc1234] dsh: turn 1 completed",
+    ]
+    assert all("secret" not in message for message in progress)
+    assert all("must not be printed" not in message for message in progress)
+
+
+def test_dsh_progress_marks_failed_tool_results() -> None:
+    tools = {"call-1": "bash"}
+    event = {
+        "type": "tool/result",
+        "data": {
+            "message": {
+                "source": {"callId": "call-1"},
+                "content": [{"type": "tool-result", "isError": True}],
+            }
+        },
+    }
+
+    assert _dsh_progress_message(event, tools) == "tool bash failed"
+
+
+def test_dsh_progress_tolerates_invalid_usage_counts() -> None:
+    event = {
+        "type": "assistant/message",
+        "data": {
+            "turn": 2,
+            "step": 3,
+            "usage": {
+                "inputTokens": "unknown",
+                "cacheReadTokens": None,
+                "outputTokens": [],
+                "reasoningTokens": False,
+            },
+        },
+    }
+
+    assert _dsh_progress_message(event, {}) == (
+        "step 2.3 model response (input=0, cached=0, output=0, reasoning=0)"
+    )
 
 
 def test_kimi_command_is_headless_and_does_not_receive_any_key() -> None:
@@ -261,6 +369,164 @@ def test_dsh_summary_aggregates_session_usage(tmp_path: Path) -> None:
         "output_tokens": 6,
         "reasoning_output_tokens": 3,
     }
+
+
+def test_sync_dsh_trace_prefers_main_session(tmp_path: Path) -> None:
+    instance_dir = tmp_path / "instance"
+    main = instance_dir / "dsh-sessions" / "project" / "session-main"
+    child = instance_dir / "dsh-sessions" / "project" / "session-child"
+    main.mkdir(parents=True)
+    child.mkdir(parents=True)
+    main_content = (
+        '{"type":"session","delegationDepth":0}\n'
+        '{"type":"turn/end","data":{"turn":1}}\n'
+    )
+    (main / "session.jsonl").write_text(main_content)
+    (child / "session.jsonl").write_text(
+        '{"type":"session","delegationDepth":1}\n'
+    )
+
+    selected = _sync_dsh_trace(instance_dir)
+
+    assert selected == main / "session.jsonl"
+    assert (instance_dir / "instance.dsh.jsonl").read_text() == main_content
+
+
+def test_sync_dsh_trace_rejects_compressed_only_sessions(tmp_path: Path) -> None:
+    instance_dir = tmp_path / "instance"
+    session = instance_dir / "dsh-sessions" / "project" / "session"
+    session.mkdir(parents=True)
+    (session / "session.jsonl.zstd").write_bytes(b"compressed")
+
+    with pytest.raises(RuntimeError, match="only compressed session logs"):
+        _sync_dsh_trace(instance_dir)
+
+
+def test_required_artifact_copy_reports_docker_failure(tmp_path: Path) -> None:
+    class FailingDocker:
+        def run(self, args: list[str], **kwargs: object):
+            return subprocess.CompletedProcess(args, 1, "missing source")
+
+    with pytest.raises(RuntimeError, match="missing source"):
+        _copy_required(
+            FailingDocker(),
+            "task:/tmp/session",
+            tmp_path / "session",
+            "DSH sessions",
+        )
+
+
+def test_collect_codex_session_copies_only_current_native_rollout(
+    tmp_path: Path,
+) -> None:
+    session_id = "019ffa80-f0b3-7ec1-b314-64fadde424d9"
+    instance_dir = tmp_path / "owner__repo.abc1234"
+    instance_dir.mkdir()
+    (instance_dir / f"{instance_dir.name}.codex.jsonl").write_text(
+        '{"type":"thread.started","thread_id":"'
+        f"{session_id}"
+        '"}\n'
+    )
+    remote = (
+        "/tmp/pb-codex-home/sessions/2026/08/15/"
+        f"rollout-2026-08-15T08-23-56-{session_id}.jsonl"
+    )
+
+    class RecordingDocker:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, args: list[str], **kwargs: object):
+            self.calls.append(args)
+            if args[0] == "exec":
+                return subprocess.CompletedProcess(args, 0, remote + "\n")
+            destination = Path(args[2])
+            destination.write_text(
+                '{"type":"session_meta","payload":{"id":"'
+                f"{session_id}"
+                '","session_id":""}}\n'
+            )
+            return subprocess.CompletedProcess(args, 0, "")
+
+    docker = RecordingDocker()
+    copied = _collect_codex_session(docker, "task", instance_dir)
+
+    assert copied == (
+        instance_dir
+        / "codex-sessions"
+        / "2026"
+        / "08"
+        / "15"
+        / f"rollout-2026-08-15T08-23-56-{session_id}.jsonl"
+    )
+    assert docker.calls[1][1] == f"task:{remote}"
+    assert docker.calls[1][1] != "task:/tmp/pb-codex-home/sessions"
+    manifest = json.loads((instance_dir / "codex-session.json").read_text())
+    assert manifest == {
+        "session_id": session_id,
+        "rollout": (
+            "codex-sessions/2026/08/15/"
+            f"rollout-2026-08-15T08-23-56-{session_id}.jsonl"
+        ),
+    }
+    summary = _summarize_codex(instance_dir)
+    assert summary["session_id"] == session_id
+    assert summary["session_files"] == [manifest["rollout"]]
+
+
+def test_collect_codex_session_requires_thread_started(tmp_path: Path) -> None:
+    instance_dir = tmp_path / "instance"
+    instance_dir.mkdir()
+    (instance_dir / "instance.codex.jsonl").write_text(
+        '{"type":"turn.completed"}\n'
+    )
+
+    with pytest.raises(RuntimeError, match="did not contain thread.started"):
+        _collect_codex_session(object(), "task", instance_dir)
+
+
+def test_collect_kimi_sessions_requires_replayable_native_artifacts(
+    tmp_path: Path,
+) -> None:
+    instance_dir = tmp_path / "instance"
+    instance_dir.mkdir()
+
+    class RecordingDocker:
+        def run(self, args: list[str], **kwargs: object):
+            destination = Path(args[2])
+            if args[1].endswith("/sessions"):
+                session = destination / "workspace" / "session"
+                agent = session / "agents" / "main"
+                agent.mkdir(parents=True)
+                (session / "state.json").write_text("{}\n")
+                (agent / "wire.jsonl").write_text('{"type":"turn"}\n')
+            else:
+                destination.write_text('{"id":"session"}\n')
+            return subprocess.CompletedProcess(args, 0, "")
+
+    _collect_kimi_sessions(RecordingDocker(), "task", instance_dir)
+
+    assert (instance_dir / "kimi-session-index.jsonl").is_file()
+    assert list((instance_dir / "kimi-sessions").rglob("state.json"))
+    assert list((instance_dir / "kimi-sessions").rglob("wire.jsonl"))
+
+
+def test_collect_kimi_sessions_rejects_missing_wire_trace(tmp_path: Path) -> None:
+    instance_dir = tmp_path / "instance"
+    instance_dir.mkdir()
+
+    class IncompleteDocker:
+        def run(self, args: list[str], **kwargs: object):
+            destination = Path(args[2])
+            if args[1].endswith("/sessions"):
+                destination.mkdir()
+                (destination / "state.json").write_text("{}\n")
+            else:
+                destination.write_text('{"id":"session"}\n')
+            return subprocess.CompletedProcess(args, 0, "")
+
+    with pytest.raises(RuntimeError, match="replayable wire.jsonl"):
+        _collect_kimi_sessions(IncompleteDocker(), "task", instance_dir)
 
 
 def test_kimi_summary_uses_last_message_and_aggregates_all_agents(

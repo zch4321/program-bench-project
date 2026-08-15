@@ -299,6 +299,9 @@ runs/<run-name>/
     ├── submission.tar.gz
     ├── <instance-id>.codex.jsonl
     ├── <instance-id>.codex.stderr.log
+    ├── codex-session.json                # 当前 Codex 原生 session ID 与 rollout 路径
+    ├── codex-sessions/                   # 可恢复的 Codex 原生 rollout
+    ├── <instance-id>.dsh.jsonl           # 使用 DSH 时，主会话原始事件流
     ├── <instance-id>.dsh.stdout.log      # 使用 DSH 时
     ├── <instance-id>.dsh.stderr.log      # 使用 DSH 时
     ├── dsh-sessions/                     # 使用 DSH 时，原始 JSONL 轨迹
@@ -311,6 +314,12 @@ runs/<run-name>/
     ├── proxy.log                       # 仅 API Key 模式
     └── <instance-id>.eval.json       # 评测完成后生成
 ```
+
+Codex 推理不再使用 `--ephemeral`。运行器从 `<instance-id>.codex.jsonl` 读取当前 `thread.started` ID，只复制与该 ID 对应的原生 rollout 到 `codex-sessions/`，不会把 ChatGPT 登录 volume 中的历史会话一起复制。把该目录按原层级还原到 `$CODEX_HOME/sessions/` 后，可以使用 `codex exec resume <session-id>` 恢复；具体 ID 记录在 `codex-session.json`。`history.persistence=none` 仍然保留，因为它只关闭额外的 `history.jsonl`，不影响原生 rollout。
+
+Kimi 的 `sessions/` 和 `session_index.jsonl` 现在都按必需产物复制，并检查至少包含 `state.json` 与可重放的 `wire.jsonl`。Codex 或 Kimi 的原生 session 缺失、无效或复制失败时，实例分别标记为 `codex_artifact_failed` 或 `kimi_artifact_failed`，但已经生成的 submission 仍会打包保留。
+
+DSH 运行时会跟踪容器内持续追加的主会话 JSONL，并实时显示 turn、step、模型请求、工具调用结果和 Token 用量；消息正文、工具参数及工具输出不会打印到终端。运行结束后，顶层 `<instance-id>.dsh.jsonl` 会用持久化主会话的完整内容校准，全部主/子会话仍保存在 `dsh-sessions/`。如果 DSH 没有生成未压缩 session 或完整目录复制失败，该实例会记录为 `dsh_artifact_failed`，但已经生成的 submission 仍会打包保留。
 
 最终分数以 `programbench info` 的输出为准；官方评测成功完成后，`./pb eval` 会自动调用该命令。
 
@@ -343,7 +352,7 @@ python3 scripts/codex_jsonl_to_markdown.py \
 - API Key 模式下，每个任务都有独立的 Docker `--internal` 网络。唯一同时连接内外网络的是一个只读代理：Codex 运行时仅接受 Responses 路径，DSH/Kimi 运行时仅接受 Chat Completions 路径，并且只会把请求转发到一个固定的上游 URL。
 - ChatGPT 登录模式下，登录目录通过独立 Docker volume 挂载，以便 Codex 正常刷新令牌。Codex 权限 profile 让 workspace 保持可写，但拒绝模型命令读取整个登录目录并禁止这些命令联网；项目被标记为不受信任，以跳过项目级 `.codex` 配置和 hook；同时不再使用跳过沙箱的危险参数。
 - Codex 的 Linux 权限 profile 依赖 bubblewrap。为让内层 bubblewrap 在 Docker 中工作，ChatGPT 任务容器使用固定版本的 setuid bubblewrap、显式加入 `SYS_ADMIN`、`SYS_CHROOT`、`SETUID`、`SETGID`，并放开外层 seccomp/AppArmor。任务接入公网桥接网络之前，运行器会真实执行两项内层沙箱探针：确认 `auth.json` 不可读，并确认 workspace 写入能够落盘。任一探针失败就终止该实例，不会发起模型请求。API Key 模式不需要这些额外权限。
-- Codex 网页搜索和子代理功能均被禁用；用户配置及规则不会加载；会话为临时会话；完整 JSONL 运行轨迹会被保存。
+- Codex 网页搜索和子代理功能均被禁用；用户配置及规则不会加载；stdout JSONL 与当前会话的原生可恢复 rollout 都会保存，ChatGPT 登录 volume 中的其他历史会话不会复制到 run。
 - DSH 使用官方 headless profile 和原生工具模式，关闭网页搜索、遥测和标题模型调用；会话以可直接读取的 JSONL 保存，元数据汇总主代理和子代理的 token 用量。
 - Kimi 使用官方 print mode 和 `stream-json`，配置目录、用户 HOME 与技能目录均为每任务隔离；禁用遥测、自动升级、网页工具和 MCP 工具。`rg` 已固定在资产镜像中，不会尝试从无公网的任务容器下载；Token 汇总覆盖主代理和子代理的 `wire.jsonl`。
 - `submission.tar.gz` 由任务容器内的 `agent` 用户创建，并排除参考程序 `./executable`、`.git` 和 Codex 状态文件。
@@ -360,6 +369,7 @@ API Key 模式仅在调试时使用 `--keep-containers`。该选项会保留代�
 - [Kimi Code 配置文件](https://moonshotai.github.io/kimi-code/en/configuration/config-files.html)
 - [Kimi Code 会话与轨迹](https://moonshotai.github.io/kimi-code/en/guides/sessions.html)
 - [Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode)
+- [Codex CLI 命令与 session resume](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 - [Codex 身份验证](https://learn.chatgpt.com/docs/auth)
 - [Codex 无界面环境登录](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
 - [Codex 权限 profile](https://learn.chatgpt.com/docs/permissions)
